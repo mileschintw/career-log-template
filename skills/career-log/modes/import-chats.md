@@ -76,9 +76,9 @@ Continue with [import.md](import.md) from step 3, treating each conversation as 
 3. Commit on the user's yes, as [commits.md › Bulk data changes](../commits.md#bulk-data-changes) says: `import: <n> file(s), <m> entr(y/ies) (<platforms>)`, each noun in the singular or plural its count takes (1 file, 2 files; 1 entry, 0 entries).
 4. **Offer the *Found for setup* values**, as [import](import.md) step 7 says: on a yes, each one, one at a time, through [setup › Changes](setup.md#changes); on a no, none, and tell the user in one line that the `.export-deny` lines committed during the merge stay (import step 7 says why). Done when the user has answered each offer, or there was none to make.
 5. Delete the scratch work directory and any capture files. The raw exports stay in the ignored `sources/inbox/` until the user moves them to their own backup. Remind them, and never delete them yourself.
-6. **Next up**, after items 4 and 5: run the command [SKILL.md › Next up](../SKILL.md#rules-for-every-mode) gives, with `import`.
+6. **Next up**, after items 4 and 5 and, after a yes to the import, [SKILL.md › Checks at the end](../SKILL.md#rules-for-every-mode): run the command [SKILL.md › Next up](../SKILL.md#rules-for-every-mode) gives, with `import`.
 
-Done when every exported platform is indexed, every group the user picked is extracted and merged, and the import log records what was left out in the three lines item 7.1 allows; and the user has answered the import: yes (committed and pushed, and each *Found for setup* value offered) or no (undone). The last message ends with the Next up block.
+Done when every exported platform is indexed, every group the user picked is extracted and merged, and the import log records what was left out in the three lines item 7.1 allows; and the user has answered the import: yes (committed and pushed, each *Found for setup* value offered, and the checks at the end done) or no (undone). The last message ends with the Next up block.
 
 ## 8. Report a format change to the Engine repo
 

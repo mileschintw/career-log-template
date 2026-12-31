@@ -23,7 +23,7 @@ Each rule names where it comes from (all read 2026-10-22):
 ## Length and follow-ups
 
 6. **Four minutes or less** per answer, the ceiling the employer's own guidance sets; it replaces the common "2–3 minutes", which has no reliable source. (employer)
-7. **The first telling stays short; depth comes from follow-ups.** An interviewer may spend 10–15 minutes on one Story, asking the user's role, how problems were spotted and corrected, and what they would do differently. The answers to those live in the entry's `## Likely questions`, ready to give when asked. (employer; iio; jacobian)
+7. **The first telling stays short; depth comes from follow-ups.** An interviewer may spend 10–15 minutes on one Story, asking the user's role, how problems were spotted and corrected, and what they would do differently. The entry's `## Likely questions` holds those questions, each with a short answer and the section with its facts, ready to give when asked. (employer; iio; jacobian)
 
 ## Preparing Stories
 

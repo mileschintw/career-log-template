@@ -29,6 +29,17 @@ installs it) and browser (browser.md's own check), are the modes whose files lin
 modes/<mode>-<part>.md counts for <mode>).
 In docs/guide.md it also fails on a generated block that is stale or missing, or a bad row of the
 flows table (`tools/guide.py check`; `tools/guide.py write` regenerates the blocks).
+It also fails on an address of the Engine repo or the Template (`<owner>/career-log-engine` and the
+same for career-log-template, after `<host>/` or `<host>:` or alone) whose owner or host is not that of
+tools/upgrade.py's DEV_URL or URL, in .github/, docs/, maintainer/, skills/, tools/, LICENSE,
+.claude/settings.json and the export's ALLOW list (tools/export-template.sh), the fixtures in
+tools/tests/ and maintainer/tests/ left out. A literal `<owner>` passes as the owner; a host in
+MIRRORS (a site showing the GitHub repo at the same path) has only its owner checked, and a MIRRORS
+host no address uses fails; with no host, an owner right after a slash is a local path's folder.
+In a Template or a Log (a root without `maintainer/`), a missing file the export leaves out (a path
+under tools/checks_for.py's SOURCE_ENGINE, such as docs/maintaining.md, in a folder the skeleton in
+tools/template/ does not have) is not a problem: it is in the Template's source alone, where the
+lint checks it.
 <root> defaults to the repo this script is in. Standard library only, Python 3.11+.
 
 There is no list of problems to ignore: a new check that finds breaks fixes them in the same pull
@@ -69,6 +80,16 @@ FIELD = re.compile(r"%(?:\([^)]*\))?[-#0 +]*(?:\d+|\*)?(?:\.\d+)?[sdifrxgc]")
 BARE_MODE = re.compile(r"(?<![\w./`-])([a-z][a-z-]*)(?= › | step \d)")
 FORMAT_FIELD = re.compile(FIELD.pattern + r"|\{[^{}]*\}|<[^<>\s]+>")
 FIELD_MARK = "\0"   # what check_tool writes in place of each field
+# An address of either repo: [host/ or host:]owner/name. With no host, an owner after a / or \ is a
+# folder of a local path (~/src/career-log-engine), not an address.
+ADDRESS = re.compile(r"(?:(?<![\w.-])(?P<host>[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)[/:]|(?<![\w./\\-]))"
+                     r"(?P<owner>[\w<][\w.<>-]*)/(?P<repo>career-log-(?:engine|template))(?![\w-])", re.I)
+ADDRESS_CONSTANTS = {"career-log-template": "URL", "career-log-engine": "DEV_URL"}   # in tools/upgrade.py
+# Where the addresses are checked: these and the export's ALLOW list (tools/export-template.sh)
+ADDRESS_PATHS = (".github", "docs", "maintainer", "skills", "tools", "LICENSE", ".claude/settings.json")
+ADDRESS_FIXTURES = ("tools/tests", "maintainer/tests")   # test fixtures name other owners on purpose
+# Sites that show a GitHub repo at the same owner/name path: only their owner is checked
+MIRRORS = ("gitdiagram.com",)
 MODE_CONTEXT = [
     re.compile(r"(?:`|\*\*)([a-z][a-z-]*)(?:`|\*\*) modes?\b"),
     re.compile(r"\bmodes? (?:`|\*\*)([a-z][a-z-]*)(?:`|\*\*)"),
@@ -147,6 +168,8 @@ class Linter:
         self.skill = os.path.join(self.root, *SKILL.split("/"))
         self.docs = {}
         self.problems = []
+        # The source-only paths, in a root that is not the Template's source (no maintainer/)
+        self.left_out = () if os.path.isdir(os.path.join(self.root, "maintainer")) else source_engine()
 
     def doc(self, path):
         if path not in self.docs:
@@ -187,12 +210,23 @@ class Linter:
                 return p
         return None
 
+    def exported(self, p):
+        """False for a path the export leaves out, in a Template or a Log; True otherwise. A path of
+        SOURCE_ENGINE whose folder the skeleton (tools/template/) has, such as LICENSE or
+        .github/ISSUE_TEMPLATE/, ships from there."""
+        rel = os.path.relpath(p, self.root).replace(os.sep, "/")
+        if not any(rel.startswith(t) if t.endswith("/") else rel == t for t in self.left_out):
+            return True
+        return os.path.isdir(os.path.join(self.root, "tools", "template", *rel.split("/")[:-1]))
+
     def target(self, here, path, lineno, m):
         if m.group("href"):
             return self.resolve_href(here, m.group("href"), path)
-        p = self.resolve_name(here, m.group("name"))
-        if p is None:
-            self.add(path, lineno, "%s: no such file" % m.group("name"))
+        name = m.group("name")
+        p = self.resolve_name(here, name)
+        if p is None and all(self.exported(os.path.normpath(os.path.join(start, *name.split("/"))))
+                             for start in (os.path.dirname(here), self.root)):
+            self.add(path, lineno, "%s: no such file" % name)
         return p
 
     def check_file(self, path, at=None):
@@ -214,7 +248,8 @@ class Linter:
                     if p is None:
                         continue
                     if not os.path.exists(p):
-                        self.add(path, lineno, "link %s: no such file" % href)
+                        if self.exported(p):
+                            self.add(path, lineno, "link %s: no such file" % href)
                         continue
                     if "#" in href and p.endswith(".md"):
                         anchor = href.split("#", 1)[1]
@@ -420,6 +455,7 @@ class Linter:
             if os.path.exists(p):
                 self.check_file(p, at=os.path.join(self.root, f))
         self.check_mode_lists()
+        self.check_addresses()
         guide_md = os.path.join(self.root, "docs", "guide.md")
         if os.path.exists(guide_md):
             self.check_file(guide_md)
@@ -427,6 +463,61 @@ class Linter:
                 self.add(os.path.join(self.root, *f.split("/")), n, msg)
         return self.problems
 
+
+    def check_addresses(self):
+        """Each address of the Engine repo or the Template in the Engine's files against the host and
+        owner of tools/upgrade.py's DEV_URL and URL (#23)."""
+        upgrade_py = os.path.join(self.root, "tools", "upgrade.py")
+        if not os.path.exists(upgrade_py):
+            return
+        literals = {}
+        for node in ast.parse(read(upgrade_py)).body:
+            if (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.value, ast.Constant)
+                    and getattr(node.targets[0], "id", None) in ADDRESS_CONSTANTS.values()):
+                literals[node.targets[0].id] = node.value.value
+        want = {}
+        for repo, name in sorted(ADDRESS_CONSTANTS.items()):
+            m = ADDRESS.search(literals.get(name) or "")
+            if not m or m.group("repo").lower() != repo or not m.group("host"):
+                self.add(upgrade_py, 0, "no %s literal naming %s to check the repos' addresses against" % (name, repo))
+                return
+            want[repo] = (m.group("host").lower(), m.group("owner"), name)
+        paths = list(ADDRESS_PATHS)
+        export = os.path.join(self.root, "tools", "export-template.sh")
+        if os.path.exists(export):
+            m = re.search(r'^ALLOW="([^"]*)"', read(export), re.M)
+            if not m:
+                self.add(export, 0, "no ALLOW=\"...\" line: the repos' addresses in the export's paths go unchecked")
+            paths += m.group(1).split() if m else []
+        skip = {os.path.join(self.root, *rel.split("/")) for rel in ADDRESS_FIXTURES}
+        files = set()
+        for rel in paths:
+            top = os.path.join(self.root, *rel.split("/"))
+            if os.path.isfile(top):
+                files.add(top)
+            for d, dirs, names in os.walk(top):
+                dirs[:] = [x for x in dirs if os.path.join(d, x) not in skip]
+                files.update(os.path.join(d, n) for n in names)
+        mirrors = set()
+        for path in sorted(files):
+            with open(path, "rb") as f:
+                data = f.read()
+            if b"\0" in data:
+                continue
+            for i, line in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+                for m in ADDRESS.finditer(line):
+                    host, owner, name = want[m.group("repo").lower()]
+                    if (m.group("host") or "").lower() in MIRRORS:
+                        mirrors.add(m.group("host").lower())
+                    text = "%s/%s" % ("/".join(filter(None, (m.group("host"), m.group("owner")))), m.group("repo"))
+                    if m.group("owner") != "<owner>" and m.group("owner").lower() != owner.lower():
+                        self.add(path, i, "address %s: owner %s, not %s as upgrade.%s says" % (text, m.group("owner"), owner, name))
+                    elif m.group("host") and m.group("host").lower() not in (host,) + MIRRORS:
+                        self.add(path, i, "address %s: host %s, not %s as upgrade.%s says (a site that shows the "
+                                 "GitHub repo at the same path goes in MIRRORS in tools/skill_lint.py)"
+                                 % (text, m.group("host"), host, name))
+        for h in sorted(set(MIRRORS) - mirrors):
+            self.add(os.path.join(self.root, "tools", "skill_lint.py"), 0, "MIRRORS lists %s, which no address uses: take it out" % h)
 
     def check_mode_lists(self):
         """tools/check.py's MODES and NEEDS against the modes table and the files that link browser.md."""
@@ -454,6 +545,16 @@ class Linter:
         if browser != linking:
             self.add(check_py, line, "NEEDS's modes with playwright-cli differ from the modes whose files link browser.md:"
                      " %s only in NEEDS, %s only linking" % (sorted(browser - linking) or "none", sorted(linking - browser) or "none"))
+
+
+def source_engine():
+    """tools/checks_for.py's SOURCE_ENGINE beside this script: the paths only the Template's source
+    holds, which the export leaves out. Read, not imported: checks_for.py imports logfiles.py."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "checks_for.py")
+    for node in ast.parse(read(path)).body:
+        if isinstance(node, ast.Assign) and getattr(node.targets[0], "id", None) == "SOURCE_ENGINE":
+            return tuple(ast.literal_eval(node.value))
+    raise SystemExit("skill_lint.py: no SOURCE_ENGINE in %s" % path)
 
 
 def guide_module():

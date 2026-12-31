@@ -12,6 +12,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLS = os.path.dirname(HERE)
 REPO = os.path.dirname(TOOLS)
 TOOL = os.path.join(TOOLS, "upgrade.py")
+# The Template's source, the one root with maintainer/, alone has upgrade-skeleton.*, and upgrade-next.*
+# but in a Dev build: a Template or a Log skips the tests that read them (#33). A Template exported to
+# a folder is no git repo yet: it skips the tests that read this repo's commits.
+SOURCE = os.path.isdir(os.path.join(REPO, "maintainer"))
+NOT_SOURCE = "not the Template's source: no maintainer/"
+GIT = os.path.exists(os.path.join(REPO, ".git"))
+NOT_GIT = "not a git repo (a Template exported to a folder)"
 
 spec = importlib.util.spec_from_file_location("upgrade", TOOL)
 upgrade = importlib.util.module_from_spec(spec)
@@ -19,17 +26,12 @@ spec.loader.exec_module(upgrade)
 spec = importlib.util.spec_from_file_location("logfiles", os.path.join(TOOLS, "logfiles.py"))
 logfiles = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(logfiles)
+spec = importlib.util.spec_from_file_location("checks_for", os.path.join(TOOLS, "checks_for.py"))
+checks_for = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(checks_for)
 
 ALLOW = 'ALLOW="skills tools AGENTS.md .gitignore"\n'
 OLD_SHA = "e6a5565a4807db1ab30b0eb70f8c2fd1421ac4df"
-
-
-def rmtree(path):
-    """shutil.rmtree that also removes git's read-only object files on Windows."""
-    def retry(func, p, _):
-        os.chmod(p, 0o700)
-        func(p)
-    shutil.rmtree(path, onerror=retry)
 
 
 def git(cwd, *args):
@@ -54,6 +56,7 @@ def init(path):
     git(path, "config", "user.email", "test@example.com")
     git(path, "config", "user.name", "Test")
     git(path, "config", "core.autocrlf", "false")
+    logfiles.no_maintenance(path)   # upgrade.py fetches the releases into a Log: no gc left running
 
 
 V020 = {
@@ -88,7 +91,7 @@ class Upgrade(unittest.TestCase):
         self.url = "file://" + self.tpl.replace("\\", "/")
 
     def tearDown(self):
-        rmtree(self.tmp)
+        logfiles.rmtree(self.tmp)
 
     def log(self, version="0.2.0", edits=None, name="log"):
         """A Log made from v<version>, its first commit only, with edits committed on top."""
@@ -137,6 +140,30 @@ class Upgrade(unittest.TestCase):
         self.assertIn("dropped: skills/career-log/modes/old.md", out)   # 0.3.0 deletes it
         self.assertNotIn("entries/2026-01-x.md", "\n".join(out))
 
+    def test_plan_prints_the_rule_changes_after_the_logs_version(self):
+        # the target's list, whatever the releases on the way held; the Log's own version and older stay out
+        write(self.tpl, {upgrade.RULES: "# Rule changes\n\n- no release: skipped\n\n## 0.3.1\n\n- **B:** second\n- **C:** third\n"
+                                        "\n## 0.3.0\n\nA sentence.\n- **A:** first\n\n## 0.2.0\n\n- **Old:** the Log has it\n",
+                         "tools/TEMPLATE_VERSION": "0.3.2\nsource 3333333\n"})
+        git(self.tpl, "add", "-A")
+        git(self.tpl, "commit", "-q", "-m", "0.3.2")
+        git(self.tpl, "tag", "v0.3.2")
+        rc, out = self.plan(self.log())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([l for l in out if l.startswith("rule: ")],
+                         ["rule: 0.3.0: **A:** first", "rule: 0.3.1: **B:** second", "rule: 0.3.1: **C:** third"])
+        self.assertEqual(out[-3:], [l for l in out if l.startswith("rule: ")])
+        # a target with no list prints no line
+        rc, out = self.plan(self.log(name="log2"), "--to", "0.3.1")
+        self.assertEqual((rc, [l for l in out if l.startswith("rule: ")]), (0, []))
+
+    def test_rule_changes_from_a_dev_build(self):
+        # a Dev build of 0.4.2 may lack a part of 0.4.2's changes, so its Log is asked about them all
+        text = "## 0.4.2\n- x\n## 0.4.1\n- y\n"
+        self.assertEqual(upgrade.rule_changes(text, "0.4.2-dev.3"), [("0.4.2", "x")])
+        self.assertEqual(upgrade.rule_changes(text, "0.4.2"), [])
+        self.assertEqual(upgrade.rule_changes(text.replace("\n", "\r\n"), "0.4.1"), [("0.4.2", "x")])
+
     def test_plan_mode_change_is_no_edit(self):
         log = self.log()
         git(log, "update-index", "--chmod=+x", "tools/export-template.sh")
@@ -183,7 +210,7 @@ class Upgrade(unittest.TestCase):
             self.assertIn("upgrade to v%s first" % upgrade.BRIDGE, out[0])
             self.assertEqual((upgrade.FLOOR, upgrade.BRIDGE), ("0.2.0", "0.3.2"))   # the docs name both
             self.assertFalse(os.path.exists(upgrade.state_path(log)))
-            rmtree(log)
+            logfiles.rmtree(log)
 
     def test_plan_next_stamp(self):
         rc, out = self.plan(self.log(edits={"tools/TEMPLATE_VERSION": "next\nsource 3333333\n"}))
@@ -307,9 +334,9 @@ class Upgrade(unittest.TestCase):
         with open(p, "rb") as f:
             self.assertEqual(f.read(), b"a 0.4.0\r\nb\r\nc\r\nd mine\r\n")
 
-    def front_page_release(self, version, head, zh_head):
-        page = head + "## Entries\n\n| Entry |\n|---|\n\n## License\n\nMIT\n"
-        zh = zh_head + "## 條目\n\n見英文版。\n"
+    def front_page_release(self, version, head, zh_head, after="## License\n\nMIT\n", zh_after=""):
+        page = head + "## Entries\n\n| Entry |\n|---|\n\n" + after
+        zh = zh_head + "## 條目\n\n見英文版。\n" + zh_after
         with open(os.path.join(TOOLS, "config.py"), encoding="utf-8") as f:
             config = f.read()
         with open(os.path.join(TOOLS, "logfiles.py"), encoding="utf-8") as f:
@@ -332,9 +359,13 @@ class Upgrade(unittest.TestCase):
             sys.path.pop(0)
             sys.modules.pop("logfiles", None)
 
-    def upgrade_front_page(self, edits):
-        self.front_page_release("0.3.2", "# career-log\n\nStart with setup.\n\n", "# career-log\n\n先跑 setup。\n\n")
-        self.front_page_release("0.4.0", "# career-log\n\nStart with the guide.\n\n", "# career-log\n\n先讀指南。\n\n")
+    def upgrade_front_page(self, edits, after=("## License\n\nMIT\n",) * 2, zh_after=("",) * 2):
+        """A Log made from 0.3.2, with edits, after `engine` to 0.4.0; after and zh_after: each page's
+        sections after its entries section, in 0.3.2 and in 0.4.0."""
+        self.front_page_release("0.3.2", "# career-log\n\nStart with setup.\n\n", "# career-log\n\n先跑 setup。\n\n",
+                                after[0], zh_after[0])
+        self.front_page_release("0.4.0", "# career-log\n\nStart with the guide.\n\n", "# career-log\n\n先讀指南。\n\n",
+                                after[1], zh_after[1])
         log = self.log("0.3.2", edits)
         self.assertEqual(self.plan(log)[0], 0)
         rc, out = self.run_tool("engine", log, "0.4.0")
@@ -358,6 +389,89 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(f.read(), mine)
         self.assertFalse(os.path.exists(os.path.join(log, "README.zh-TW.md")))
         self.assertEqual(self.front_page_state(log), "edited")
+
+    # #20: the sections after the entries section (Upstream, renamed Engine repo in 0.4.1, and Upgrade)
+    AFTER = ("## Upstream\n\nReport it in the Template.\n\n## License\n\nMIT\n",
+             "## Engine repo\n\nReport it in the Engine repo.\n\n## Upgrade\n\nDev builds too.\n\n## License\n\nMIT\n")
+    ZH_AFTER = ("## 上游\n\n回報到 Template。\n", "## Engine repo\n\n回報到 Engine repo。\n")
+    REVIEW = ("review: README.md after its `## Entries` section: this Log's own text; 0.4.0 changes the Template's "
+              "there, from .build/upgrade/pages/old/README.md to .build/upgrade/pages/new/README.md")
+
+    def test_engine_updates_the_unedited_sections_after_the_entries_section(self):
+        """The owner's text above the entries heading and the entry rows stay; the Template's sections
+        after them, unedited, become the release's, in the page's own line ends and byte order mark."""
+        mine = "\ufeff# My log\n\nMy own words.\n\n## Entries\n\n| Entry |\n|---|\n| [mine](entries/2026-01-x.md) |\n\n"
+        log, out = self.upgrade_front_page({"README.md": (mine + self.AFTER[0]).replace("\n", "\r\n")},
+                                           self.AFTER, self.ZH_AFTER)
+        self.assertIn("done: README.md after its `## Entries` section: the Template's text, unedited, now 0.4.0's", out)
+        self.assertIn("done: README.zh-TW.md after its `## 條目` section: the Template's text, unedited, now 0.4.0's", out)
+        self.assertFalse([l for l in out if l.startswith("review:") or "README.md above" in l], out)
+        with open(os.path.join(log, "README.md"), "rb") as f:
+            self.assertEqual(f.read().decode("utf-8"), (mine + self.AFTER[1]).replace("\n", "\r\n"))
+        with open(os.path.join(log, "README.zh-TW.md"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), "# career-log\n\n先讀指南。\n\n## 條目\n\n見英文版。\n" + self.ZH_AFTER[1])
+        self.assertEqual(self.front_page_state(log), "edited")
+
+    def test_engine_asks_about_edited_sections_after_the_entries_section(self):
+        """An owner who changed those sections keeps them: a `review:` line names the Template's old and
+        new text there, for the mode to offer; the rest of the page still updates."""
+        top = "# career-log\n\nStart with setup.\n\n## Entries\n\n| Entry |\n|---|\n\n"
+        own = self.AFTER[0] + "\n## Contact\n\nMy own section.\n"
+        log, out = self.upgrade_front_page({"README.md": top + own}, self.AFTER, self.ZH_AFTER)
+        self.assertIn(self.REVIEW, out)
+        self.assertIn("done: README.md above `## Entries`: the Template's page, unedited, now 0.4.0's", out)
+        self.assertIn("done: README.zh-TW.md after its `## 條目` section: the Template's text, unedited, now 0.4.0's", out)
+        with open(os.path.join(log, "README.md"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), top.replace("setup", "the guide") + own)
+        for side, text in (("old", self.AFTER[0]), ("new", self.AFTER[1])):
+            with open(os.path.join(log, ".build", "upgrade", "pages", side, "README.md"), encoding="utf-8", newline="") as f:
+                self.assertEqual(f.read(), text)
+
+    def test_engine_asks_about_sections_the_owner_deleted(self):
+        """A page that ends at its entries section, where the Template's has sections after it."""
+        page = "# career-log\n\nStart with setup.\n\n## Entries\n\n| Entry |\n|---|\n"
+        log, out = self.upgrade_front_page({"README.md": page}, self.AFTER)
+        self.assertEqual([l for l in out if l.startswith("review:")], [self.REVIEW])
+        with open(os.path.join(log, "README.md"), encoding="utf-8", newline="") as f:
+            self.assertTrue(f.read().endswith("| Entry |\n|---|\n"))
+
+    def test_engine_updates_sections_an_earlier_template_left(self):
+        """An older tool left the sections after the entries section as they were, so a Log it moved
+        to 0.4.0 can still hold 0.3.2's: Template text, unedited, though not 0.4.0's."""
+        head = "# career-log\n\nStart with setup.\n\n"
+        for version, after in (("0.3.2", self.AFTER[0]), ("0.4.0", "## Upstream\n\nReport it here.\n\n## License\n\nMIT\n"),
+                               ("0.4.1", self.AFTER[1])):
+            self.front_page_release(version, head, "# career-log\n\n先跑 setup。\n\n", after)
+        top = head + "## Entries\n\n| Entry |\n|---|\n\n"
+        log = self.log("0.4.0", {"README.md": top + self.AFTER[0]})
+        self.assertEqual(self.plan(log)[0], 0)
+        rc, out = self.run_tool("engine", log, "0.4.1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("done: README.md after its `## Entries` section: the Template's text, unedited, now 0.4.1's", out)
+        self.assertFalse([l for l in out if l.startswith("review:")], out)
+        with open(os.path.join(log, "README.md"), encoding="utf-8", newline="") as f:
+            self.assertEqual(f.read(), top + self.AFTER[1])
+
+    def test_engine_is_silent_on_edited_sections_the_release_keeps(self):
+        """Nothing to say when the Template's text after the entries section did not change."""
+        top = "# career-log\n\nStart with setup.\n\n## Entries\n\n| Entry |\n|---|\n\n"
+        log, out = self.upgrade_front_page({"README.md": top + "## Mine\n\nedited\n"})
+        self.assertFalse([l for l in out if " after its " in l or l.startswith("review:")], out)
+
+    def test_engine_is_silent_when_the_owner_has_the_releases_sections(self):
+        top = "# career-log\n\nStart with setup.\n\n## Entries\n\n| Entry |\n|---|\n\n"
+        log, out = self.upgrade_front_page({"README.md": top + self.AFTER[1]}, self.AFTER)
+        self.assertFalse([l for l in out if l.startswith("review:") or "README.md after" in l], out)
+
+    def test_page_parts_ends_the_entries_section_at_a_heading_outside_a_code_fence(self):
+        page = "# Log\r\n## Entries\r\n| a |\r\n```\r\n## not a heading\r\n```\r\n### Sub\r\n##  End\r\nMIT\r\n"
+        self.assertEqual(upgrade.page_parts(page.encode("utf-8"), "Entries"), (
+            "# Log\n", "## Entries\n| a |\n```\n## not a heading\n```\n### Sub\n", "##  End\nMIT\n"))
+        self.assertEqual(upgrade.page_parts(b"# Log\n## Entries", "Entries"), ("# Log\n", "## Entries", ""))
+        fenced = "## Entries\n````md\n```\n## in the fence\n````\n~~~\n## in this one too\n## End\n"
+        self.assertEqual(upgrade.page_parts(fenced.encode("utf-8"), "Entries")[2], "")
+        self.assertEqual(upgrade.FENCE.pattern, logfiles.FENCE.pattern)   # the copy holds
+        self.assertIsNone(upgrade.page_parts(b"# Log\n", "Entries"))
 
     def test_clean(self):
         log = self.log()
@@ -569,7 +683,7 @@ class Upgrade(unittest.TestCase):
         self.assertIn("0.3.2-dev.1, 0.3.2-dev.2", out[0])
         self.assertEqual(self.plan(log, "--to", "next")[0], 2)   # `next` is never a target
         self.assertEqual(self.plan(log, "--to", "0.3.2-dev")[0], 2)
-        rmtree(log)
+        logfiles.rmtree(log)
         rc, out = self.plan(self.log(edits={"tools/TEMPLATE_VERSION": "0.3.2-dev.5\nsource 0000000\n"}))
         self.assertEqual(rc, 1, out)
         self.assertTrue(out[0].startswith("stop: this Log's version 0.3.2-dev.5 has no Dev build tag at "), out)
@@ -583,7 +697,22 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(upgrade.SEMVER.match("0.3.2-dev.1"))   # a release, as check.py's update line reads it
 
 
+# Sample versions, each with whether it is one: a release x.y.z, or a Dev build x.y.z-dev.<n> with n
+# from 1. upgrade.VERSION and the export's --version check each say the same (#22); maintainer/devbuild.py
+# takes upgrade.py's, and tests/test_logfiles.py's OneVersionForm fails on a form written in another tool.
+VERSION_SAMPLES = [
+    ("0.4.1", True), ("0.10.0", True), ("12.0.3", True),
+    ("0.4.1-dev.1", True), ("0.4.1-dev.10", True), ("1.0.0-dev.123", True),
+    ("0.x", False), ("0.4", False), ("0.4.1.2", False), ("v0.4.1", False), ("v0.4.1-dev.1", False),
+    ("0.4.1-dev", False), ("0.4.1-dev.0", False), ("0.4.1-dev.01", False), ("0.4.1-dev.x", False),
+    ("0.4.1-dev.1.2", False), ("0.4.1-DEV.1", False), ("0.4.1-rc.1", False), ("-0.4.1", False),
+    (" 0.4.1", False), ("0.4.1 ", False), ("0.4.1\n", False), ("0.4.1\n0.4.2", False),
+    ("١.٢.٣", False),   # Arabic-Indic digits, which Python's \d takes
+]
+
+
 @unittest.skipUnless(shutil.which("sh"), "no sh on PATH")
+@unittest.skipUnless(GIT, NOT_GIT)
 class Export(unittest.TestCase):
     """tools/export-template.sh's --version checks, in a clone of this repo's HEAD."""
 
@@ -595,7 +724,7 @@ class Export(unittest.TestCase):
         git(self.src, "config", "user.name", "Test")
 
     def tearDown(self):
-        rmtree(self.tmp)
+        logfiles.rmtree(self.tmp)
 
     def export(self, *args, dest="out"):
         r = subprocess.run(["sh", "tools/export-template.sh", *args, os.path.join(self.tmp, dest)],
@@ -616,7 +745,7 @@ class Export(unittest.TestCase):
         self.assertEqual(out.splitlines()[-1], "OK")
         self.assertNotIn("coverage ran", out)
 
-    @unittest.skipUnless(os.path.isdir(os.path.join(REPO, "maintainer")), "not the Template's source")
+    @unittest.skipUnless(SOURCE, NOT_SOURCE)
     def test_source_scans_the_starter_list(self):
         # the Engine repo has no .export-deny of its own: it scans with the list every Log starts with,
         # which has no pattern, and stamps the version
@@ -631,11 +760,50 @@ class Export(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("personal content: /allowlist/", out)
 
-    def test_version_must_be_semver(self):
-        for bad in ("0.x", "0.4.1-dev", "0.4.1-dev.0", "0.4.1-rc.1", "v0.4.1-dev.1"):
-            rc, out = self.export("--version", bad)
-            self.assertEqual(rc, 1, bad)
-            self.assertIn("takes a semver", out)
+    def export_takes(self, version):
+        """Whether the export's --version check takes version. One it takes goes on to the next
+        refusal, a dest that is not empty, so no sample runs a whole export. The version goes through
+        the environment: on Windows an argument's newline splits it in two."""
+        dest = os.path.join(self.tmp, "full")
+        os.makedirs(os.path.join(dest, "x"), exist_ok=True)
+        r = subprocess.run(["sh", "-c", 'exec sh tools/export-template.sh --version "$VERSION_SAMPLE" "$DEST"'],
+                           cwd=self.src, env=dict(os.environ, VERSION_SAMPLE=version, DEST=dest),
+                           capture_output=True, encoding="utf-8", errors="replace")
+        rc, out = r.returncode, r.stdout
+        self.assertEqual(rc, 1, out)
+        if "takes a semver" in out:
+            return False
+        self.assertIn("is not empty", out)
+        return True
+
+    def disagreements(self, pattern, export_verdicts):
+        """(sample, is it a version, pattern's verdict, the export's) for each sample of VERSION_SAMPLES
+        either check gets wrong; export_verdicts maps each sample to the export's verdict."""
+        return [(v, good, pattern.match(v) is not None, export_verdicts[v]) for v, good in VERSION_SAMPLES
+                if (pattern.match(v) is not None, export_verdicts[v]) != (good, good)]
+
+    def test_version_samples(self):
+        # #22: one form of a version, written in tools/upgrade.py and in the export's --version check
+        export_verdicts = {v: self.export_takes(v) for v, _ in VERSION_SAMPLES}
+        self.assertEqual(self.disagreements(upgrade.VERSION, export_verdicts), [])
+
+    def test_version_samples_catch_a_check_that_disagrees(self):
+        # a Dev build numbered from 0, planted in the export's check alone, fails the table
+        script = os.path.join(self.src, "tools", "export-template.sh")
+        with open(script, encoding="utf-8", newline="") as f:
+            text = f.read()
+        self.assertIn(r"-dev\.[1-9][0-9]*'", text)
+        with open(script, "w", encoding="utf-8", newline="") as f:
+            f.write(text.replace(r"-dev\.[1-9][0-9]*'", r"-dev\.[0-9]+'"))
+        export_verdicts = {v: self.export_takes(v) for v, _ in VERSION_SAMPLES}
+        self.assertEqual(self.disagreements(upgrade.VERSION, export_verdicts),
+                         [("0.4.1-dev.0", False, False, True), ("0.4.1-dev.01", False, False, True)])
+        # and upgrade.VERSION as it was before #22, with the export's own verdicts right: its $ takes a
+        # final newline, and its \d takes any script's digits
+        export_verdicts = {v: good for v, good in VERSION_SAMPLES}
+        before = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-dev\.([1-9]\d*))?$")
+        self.assertEqual(self.disagreements(before, export_verdicts),
+                         [("0.4.1\n", False, True, False), ("١.٢.٣", False, True, False)])
 
     def next_guide(self, change):
         """upgrade-next.* reset to the empty skeleton, with a Log format change in the .md when change."""
@@ -652,6 +820,7 @@ class Export(unittest.TestCase):
         with open(os.path.join(up, "upgrade-next.md"), "rb") as f:
             return f.read()
 
+    @unittest.skipUnless(SOURCE, NOT_SOURCE)
     def test_dev_build_ships_the_next_guide_as_it_stands(self):
         # a Dev build is no release: a guide holding a change does not stop it, and it ships the guide
         guide = self.next_guide(change=True)
@@ -666,6 +835,7 @@ class Export(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("holds a Log format change or a new setting", out)
 
+    @unittest.skipUnless(SOURCE, NOT_SOURCE)
     def test_release_ships_no_next_guide(self):
         self.next_guide(change=False)
         rc, out = self.export("--version", "0.4.1")
@@ -673,6 +843,7 @@ class Export(unittest.TestCase):
         names = os.listdir(os.path.join(self.tmp, "out", "docs", "upgrades"))
         self.assertEqual([n for n in names if "next" in n or "skeleton" in n or n.startswith("test-")], [])
 
+    @unittest.skipUnless(SOURCE, NOT_SOURCE)
     def test_refuses_while_next_guide_holds_a_change(self):
         up = os.path.join(self.src, "docs", "upgrades")
         for ext in ("md", "py"):   # from an empty guide, whatever changes upgrade-next.* holds now
@@ -740,7 +911,10 @@ def migrated_log(tmp):
     """A Log in this source's formats, so one the pending guide has nothing left to migrate in: the
     export of HEAD, setup's config.toml and an entry with a Story, written by the export's own tools."""
     out = os.path.join(tmp, "export")
-    r = subprocess.run(["sh", "tools/export-template.sh", out], cwd=REPO, capture_output=True,
+    sh, env = checks_for.find_sh()   # Git for Windows' own when PATH has no sh
+    if not sh:
+        raise unittest.SkipTest("no sh to run tools/export-template.sh")
+    r = subprocess.run([sh, "tools/export-template.sh", out], cwd=REPO, env=env, capture_output=True,
                        encoding="utf-8", errors="replace")
     if r.returncode != 0:
         raise AssertionError("export failed:\n" + r.stdout + r.stderr)
@@ -761,6 +935,7 @@ def migrated_log(tmp):
     return log
 
 
+@unittest.skipUnless(os.path.isfile(NEXT_SCRIPT), "no upgrade-next.py: the source's, which only a Dev build ships")
 class NextGuide(unittest.TestCase):
     """Guide cases: the pending guide, docs/upgrades/upgrade-next.*, can be run again on a Log it
     already migrated (ADR 0015: a Log that follows dev builds runs it on each of them)."""
@@ -769,8 +944,9 @@ class NextGuide(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
 
     def tearDown(self):
-        rmtree(self.tmp)
+        logfiles.rmtree(self.tmp)
 
+    @unittest.skipUnless(GIT, NOT_GIT)
     def test_next_guide_runs_again_on_a_migrated_log(self):
         log = migrated_log(self.tmp)
         self.assertEqual(run_again(log), [])
@@ -799,14 +975,28 @@ class NextGuide(unittest.TestCase):
 
 
 class Source(unittest.TestCase):
-    """The tool against this repo's own export (skipped in a Template, which has the same files)."""
+    """The tool and the guides against this repo's own files; the source's own skipped in a Template."""
 
+    @unittest.skipUnless(GIT, NOT_GIT)
     def test_engine_paths_read_this_export(self):
         paths = upgrade.engine_paths(REPO, "HEAD")
         self.assertIn("skills", paths)
         self.assertIn("docs/upgrades", paths)
         self.assertIn(".github", paths)
 
+    def test_rule_change_list_reads_as_the_plan_reads_it(self):
+        with open(os.path.join(REPO, *upgrade.RULES.split("/")), encoding="utf-8") as f:
+            text = f.read()
+        releases = [l[2:].strip() for l in text.splitlines() if upgrade.SECTION.match(l)]
+        self.assertTrue(releases)
+        self.assertEqual([r for r in releases if not upgrade.SEMVER.match(r)], [], "a section names one release")
+        self.assertEqual(releases, sorted(set(releases), key=upgrade.key, reverse=True), "newest first, each once")
+        body = text[text.index("\n## "):].splitlines()
+        self.assertEqual([l for l in body if l.strip() and not l.startswith(("## ", "- **"))], [],
+                         "a change is one `- **<what>:** ...` line of the file: the plan prints no second line")
+        self.assertEqual({r for r, _ in upgrade.rule_changes(text, "0.0.0")}, set(releases), "a section with no change")
+
+    @unittest.skipUnless(SOURCE, NOT_SOURCE)
     def test_skeleton_is_empty(self):
         # the empty form a release copies to upgrade-next.*: what the export's check reads as no change
         for name, sentinel in (("upgrade-skeleton.md", "No Log format change yet."), ("upgrade-skeleton.md", "This release adds none."),
@@ -814,6 +1004,7 @@ class Source(unittest.TestCase):
             with open(os.path.join(REPO, "docs", "upgrades", name), encoding="utf-8") as f:
                 self.assertIn(sentinel, f.read().splitlines())
 
+    @unittest.skipUnless(SOURCE, NOT_SOURCE)
     def test_empty_next_guide_is_the_skeleton(self):
         # while upgrade-next.* holds no change, it is upgrade-skeleton.* as it is
         up = os.path.join(REPO, "docs", "upgrades")
@@ -836,7 +1027,7 @@ class Source(unittest.TestCase):
         if not hasattr(guide, "check_status"):
             self.skipTest("the 0.3.0 guide no longer holds #574's checks")
         root = tempfile.mkdtemp()
-        self.addCleanup(rmtree, root)
+        self.addCleanup(logfiles.rmtree, root)
         os.makedirs(os.path.join(root, "tools"))
         for name in ("entries.py", "logfiles.py"):
             shutil.copy(os.path.join(TOOLS, name), os.path.join(root, "tools", name))
@@ -880,7 +1071,7 @@ class Source(unittest.TestCase):
         if guide is None:
             self.skipTest("no guide holds #695's check")
         root = tempfile.mkdtemp()
-        self.addCleanup(rmtree, root)
+        self.addCleanup(logfiles.rmtree, root)
         os.makedirs(os.path.join(root, "tools"))
         for name in ("entries.py", "logfiles.py"):
             shutil.copy(os.path.join(TOOLS, name), os.path.join(root, "tools", name))
@@ -919,7 +1110,7 @@ def main_rerun(argv):
         shutil.copytree(argv[0], log, symlinks=True)
         faults = run_again(log)
     finally:
-        rmtree(tmp)
+        logfiles.rmtree(tmp)
     for fault in faults:
         print("FAIL: " + fault)
     print("FAIL: the guide cannot run again" if faults else "OK: the guide ran again with no change")

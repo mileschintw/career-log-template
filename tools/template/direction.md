@@ -24,3 +24,6 @@ Hard constraints: a role or employer that breaks one is out. One bullet each, wo
 ## Writing preferences for applications
 The rules every user shares are in [writing.md](skills/career-log/writing.md). This section holds the user's own preferences; where they disagree with writing.md, these win.
 <!-- The record language is in config.toml. -->
+
+## Rules for the agent
+<!-- Your own rules for how entries are written and how the agent works in this Log, one `- ` line each, for example "Keep every merged pull request as its own item". They win over the skill's rules, and an upgrade never changes them. -->

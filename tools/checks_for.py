@@ -30,11 +30,15 @@ failure's last 40 lines. Then a `ran <n> checks` line with the wall time, and th
 and the `do:` lines, for you to run. When a check it ran failed, run that one alone before you fix
 anything, since checks side by side may clash (a file lock on Windows).
 
-The map is GROUPS below: each group's triggers (an exact path, or a folder ending in `/` for
-everything under it) and the checks it runs. A group with a workflow is what that workflow in
+The map is GROUPS below: each group's triggers (an exact path, a folder ending in `/` for
+everything under it, or a path with `*` for any characters but `/`, as a workflow's `paths:` reads
+it) and the checks it runs. A group with a workflow is what that workflow in
 this repo's .github/workflows/ runs, on the same `paths:`, the workflow's own file included; groups
 that share a workflow are run together by it, on all their `paths:`. tools/tests/test_checks_for.py
-fails when a workflow and its groups disagree. A new tool or test: add its group here, and in the
+fails when a workflow and its groups disagree, and when a repo module a check imports (directly or
+through other repo modules, by an import or loaded by path) is in no trigger of the groups that run
+it or no `paths:` of their workflows (#52); its group, checks_for, runs on a change to any .py the
+guard reads (#58). A new tool or test: add its group here, and in the
 Template's source a workflow for it with the same `paths:` plus its own file, or name a workflow
 whose `paths:` it mostly shares and add its paths and steps there. A check whose script is missing (maintainer/
 in a Template) is left out, and so is a do: step that names a missing file (docs/upgrades/test-next.sh
@@ -89,9 +93,17 @@ GROUPS = [
         sh("sh tools/export-template.sh <scratch>/export",
            "the last line is `OK`, with no `note: uncommitted` line (it exports commits only: commit first)"),
     ]),
+    # The checks the Template ships, run in a fresh export (#33). It runs every test again, so here only
+    # its own script triggers it; its workflow, shared with the export group, runs it on the export's paths.
+    ("template checks", "template-scan.yml", ["maintainer/template_checks.py"], [
+        py("maintainer/template_checks.py", "the last line is `OK`; a FAIL: line names a check that fails in an "
+           "exported Template, most often a test reading a file only the source has: skip that part where "
+           "maintainer/ is missing, as tools/tests/test_upgrade.py's SOURCE does"),
+    ]),
     ("chat export", "parser-tests.yml", [
         "tools/chat_export.py", "tools/tests/test_chat_export.py", "tools/tests/make_fixtures.py",
         "tools/tests/fixtures/", "tools/tests/expected/", "tools/logfiles.py",
+        "tools/entries.py",   # test_chat_export.py loads it
     ], [
         py("tools/tests/test_chat_export.py", CHAT_EXPORT_PY),
     ]),
@@ -99,7 +111,7 @@ GROUPS = [
         "tools/check_run.py", "tools/tests/test_check_run.py", "tools/check_save.py", "tools/tests/test_check_save.py",
         "tools/chat_export.py", "tools/entries.py", "tools/logfiles.py", "tools/writing_lint.py", "tools/resume.py",
         "tools/config.py", "tools/config.default.toml", "tools/fit.py", "tools/sponsorship.py", "tools/dashboard.py",
-        "tools/sync.py", "skills/career-log/writing.md", "skills/career-log/modes/review.md", "skills/career-log/modes/scan.md",
+        "tools/sync.py", "tools/scan.py", "skills/career-log/writing.md", "skills/career-log/modes/review.md", "skills/career-log/modes/scan.md",
     ], [
         py("tools/tests/test_check_run.py"),
         py("tools/tests/test_check_save.py"),
@@ -129,6 +141,9 @@ GROUPS = [
         "tools/config.py", "tools/config.default.toml", "tools/tests/test_check.py",
         "tools/guide.py", "docs/guide.md", "skills/career-log/SKILL.md", "skills/career-log/start.py",
         "tools/setup.sh", "tools/setup.ps1",
+        # check.py loads these by name (tools_module), and what they import (#52)
+        "tools/application.py", "tools/check_save.py", "tools/writing_lint.py", "tools/fit.py", "tools/scan.py",
+        "tools/dashboard.py", "tools/sponsorship.py",
     ], [
         py("tools/tests/test_check.py", CHECK_PY),
     ]),
@@ -167,6 +182,8 @@ GROUPS = [
         "entries/_template.md", "docs/adr/", "docs/guide.md", "tools/guide.py", "tools/config.py",
         "tools/config.default.toml", "tools/logfiles.py", "tools/skill_lint.py", "tools/tests/test_guide.py",
         "tools/tests/test_skill_lint.py",
+        # the repos' addresses (#23): the constants, the export's ALLOW list it scans, the maintainer docs
+        "tools/upgrade.py", "tools/export-template.sh", "docs/publishing.md", "docs/maintaining.md",
     ], [
         py("tools/tests/test_guide.py"),
         py("tools/tests/test_skill_lint.py"),
@@ -201,7 +218,8 @@ GROUPS = [
     ]),
     ("upgrade", "upgrade-tests.yml", [
         "tools/upgrade.py", "tools/tests/test_upgrade.py", "tools/export-template.sh", "docs/upgrades/",
-        "tools/config.py", "tools/logfiles.py",
+        "tools/config.py", "tools/logfiles.py", "tools/checks_for.py",   # test_upgrade.py loads checks_for.py
+        "tools/entries.py",   # and docs/upgrades/upgrade-0.4.0.py, which loads it
     ], [
         py("tools/tests/test_upgrade.py"),
     ]),
@@ -211,19 +229,24 @@ GROUPS = [
         do("run %s, then upgrade the scratch Log it builds with docs/upgrades/upgrade-next.md through the "
            "upgrade mode; its header says how (docs/maintaining.md › Log format changes)" % NEXT_TEST, NEXT_TEST),
     ]),
+    # The guards of test_coord.py (OneExportRunner) and test_devbuild.py (OneVersionForm) read every
+    # maintainer/*.py, so both groups take them all, a new one too (#46); and the tools they import (#52)
     ("coord", "coord-tests.yml", [
-        "maintainer/coord.py", "maintainer/tests/test_coord.py", "tools/export-template.sh", "tools/deny_coverage.py",
+        "maintainer/*.py", "maintainer/tests/test_coord.py", "tools/export-template.sh", "tools/deny_coverage.py",
+        "tools/upgrade.py", "tools/logfiles.py",
     ], [
         py("maintainer/tests/test_coord.py"),
     ]),
     ("dev build", "coord-tests.yml", [
-        "maintainer/devbuild.py", "maintainer/tests/test_devbuild.py", "maintainer/coord.py", "tools/export-template.sh",
+        "maintainer/*.py", "maintainer/tests/test_devbuild.py", "tools/export-template.sh", "tools/upgrade.py",
+        "tools/logfiles.py", "tools/tests/test_logfiles.py",   # OneVersionForm loads test_logfiles.py
     ], [
         py("maintainer/tests/test_devbuild.py"),
     ]),
     ("prepush", "coord-tests.yml", [
         "maintainer/prepush.py", "maintainer/hooks/pre-push", "maintainer/tests/test_prepush.py",
-        "tools/deny_coverage.py",
+        "tools/deny_coverage.py", "tools/export-template.sh",
+        "tools/logfiles.py", "tools/entries.py", "tools/sync.py",   # deny_coverage.py imports them
     ], [
         py("maintainer/tests/test_prepush.py"),
     ]),
@@ -234,7 +257,7 @@ GROUPS = [
     ]),
     ("harness", "harness-tests.yml", [
         "maintainer/harness.py", "maintainer/tests/test_harness.py", "tools/logfiles.py", "tools/config.py",
-        "tools/config.default.toml",
+        "tools/config.default.toml", "tools/chat_export.py",   # test_harness.py imports it
     ], [
         py("maintainer/tests/test_harness.py"),
     ]),
@@ -247,6 +270,7 @@ GROUPS = [
     ("application", "application-tests.yml", [
         "tools/application.py", "tools/entries.py", "tools/logfiles.py", "tools/check_save.py",
         "tools/writing_lint.py", "tools/resume.py", "tools/tests/test_application.py",
+        "tools/config.py", "tools/fit.py", "tools/sponsorship.py", "tools/dashboard.py", "tools/scan.py",
     ], [
         py("tools/tests/test_application.py"),
     ]),
@@ -255,14 +279,21 @@ GROUPS = [
     ], [
         py("tools/tests/test_sync.py"),
     ]),
+    # tools/tests/test_checks_for.py's EveryImport (#52) reads the imports of every .py a check
+    # reaches, so a change to any of them, a new one too, can add or remove an edge it checks (#58)
     ("checks_for", "checks-for-tests.yml", [
-        "tools/checks_for.py", "tools/tests/test_checks_for.py", EXPORT, ".github/workflows/",
+        EXPORT, ".github/workflows/", "tools/*.py", "tools/tests/*.py", "maintainer/*.py", "maintainer/tests/*.py",
+        "docs/upgrades/*.py",
     ], [
         py("tools/tests/test_checks_for.py"),
     ]),
     # the guards that keep a shared helper the one copy (engine-changes.md › A shared helper and its
     # guard test) scan every tool, so they run on a change to any of them, where a copy would land
     ("tool guards", "template-scan.yml", ["tools/"], [
+        py("tools/tests/test_logfiles.py"),
+    ]),
+    # and those that scan maintainer/ too (OneRmtree), on a change to a maintainer tool or its tests
+    ("maintainer guards", "maintainer-guards.yml", ["maintainer/*.py", "maintainer/tests/"], [
         py("tools/tests/test_logfiles.py"),
     ]),
 ]
@@ -297,7 +328,11 @@ def triggers(group, root):
 
 
 def matches(path, trigger):
-    return path.startswith(trigger) if trigger.endswith("/") else path == trigger
+    if trigger.endswith("/"):
+        return path.startswith(trigger)
+    if "*" in trigger:   # as paths: reads it: * stays within one folder
+        return re.fullmatch("[^/]*".join(map(re.escape, trigger.split("*"))), path) is not None
+    return path == trigger
 
 
 def kind(path, root):

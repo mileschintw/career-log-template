@@ -40,6 +40,10 @@ _Avoid_: style guide, writing preferences (that is the personal part)
 What the user wants: target roles (ranked), the sorting order for employers, work authorisation and other hard constraints, what to emphasise per target. Log content in `direction.md`, each line with its source; no defaults, so an item with no line, or only a `GAP:` line, is empty. Formerly part of "settings".
 _Avoid_: setting, preference (`direction.md` uses "preferences" for its own content)
 
+**Own rule**:
+A user's rule for how entries are written or how the agent works in their Log, a line of `direction.md` under `## Rules for the agent`. It wins over the Engine's rules, except *Provenance*, *Attribution* and *Gap*; an upgrade never changes it.
+_Avoid_: custom rule, override, writing preference (that is for the text of applications)
+
 **Config**:
 A choice about how the Engine runs for one Log, each with a safe default: the record language, whether to read interviewer profiles only signed-in members can see (default `never`), whether the front page is trimmed, and how far back and how much a scan collects, screens, fits and drafts. Kept in `config.toml` at the Log root, committed; a field left out takes its default from `tools/config.default.toml`. No `config.toml` means setup has not run for that Log. Formerly part of "settings".
 _Avoid_: setting, preference, option

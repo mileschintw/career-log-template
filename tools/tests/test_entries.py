@@ -3,7 +3,7 @@
 
   python3 -I tools/tests/test_entries.py
 """
-import datetime, importlib.util, io, os, re, shutil, subprocess, sys, tempfile, unittest
+import datetime, importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, unittest
 from contextlib import redirect_stdout
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -36,7 +36,8 @@ class Log(unittest.TestCase):
         self.root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.root, True)
         os.makedirs(os.path.join(self.root, "entries"))
-        self.write("entries/_template.md", entry(title="", period="YYYY-MM – YYYY-MM"))
+        self.write("entries/_template.md", entry(title="", period="YYYY-MM – YYYY-MM").replace(
+            "<!-- a comment -->", "<!-- the template's own comment -->"))
 
     def write(self, path, text, mode="w"):
         full = os.path.join(self.root, path)
@@ -473,6 +474,39 @@ class ShapeTest(Log):
         self.assertEqual(self.run_tool("list", "--root", self.root, "--consolidated", W_PATH)[0], 2)
 
 
+class TemplateCommentsTest(Log):
+    """`check --consolidated`: the comments `new` copies from the template, left in a section that is filled."""
+    TEMPLATE = ("# <title>\n<!-- What goes in: what a resume line uses. -->\n\n## One line\n<!-- If you could say one"
+                " sentence, what? -->\n\n## Lessons\n<!-- What you learned; what you would do. -->\n\n## Results and"
+                " evidence\n| Metric | Source |\n|---|---|\n<!-- Non-numeric results too: adoption, praise. -->\n\n"
+                "## Conflicts\n<!-- Open: a line starting `Open:`, each side quoted.\nSettled: one line. -->\n\n"
+                "## Pending\n<!-- Facts not yet placed in the sections. -->\n")
+
+    def left(self, body):
+        self.write("entries/_template.md", self.TEMPLATE)
+        self.write(W_PATH, entry().split("## One line")[0].replace("# Widget Sorter\n", "# Widget Sorter\n" + body))
+        lines = self.run_tool("check", "--root", self.root, "--today", TODAY, "--consolidated", W_PATH)[1]
+        plain = self.check()[1]
+        self.assertFalse([l for l in plain if "template comments" in l], plain)   # an old entry stays valid
+        return [l for l in lines if l.startswith("template comments")]
+
+    def test_filled_sections_are_named_once_in_one_line(self):
+        body = self.TEMPLATE.split("# <title>\n")[1]
+        body = body.replace("what? -->\n", "what? -->\nSorted widgets.\n").replace(
+            "|---|---|\n", "|---|---|\n| speed | PR 1 |\n").replace("one line. -->\n", "one line. -->\nnone\n")
+        self.assertEqual(self.left(body), ["template comments left: %s: under the title, One line, Results and"
+                                           " evidence, Conflicts" % W_PATH])
+
+    def test_empty_sections_and_a_comment_of_the_users_pass(self):
+        body = ("\n## One line\n<!-- ask Sam about this -->\nSorted widgets.\n\n## Lessons\n<!-- What you learned; what"
+                " you would do. -->\nGAP:\n\n## Pending\n<!-- Facts not yet placed in the sections. -->\n")
+        self.assertEqual(self.left(body), [])
+
+    def test_a_comment_an_older_template_ended_otherwise_counts(self):
+        body = "\n## Lessons\n<!-- What you learned; what you\nwould change, in full. -->\nProfile first.\n"
+        self.assertEqual(self.left(body), ["template comments left: %s: Lessons" % W_PATH])
+
+
 class ShapeEdgeTest(Log):
     """Forms the first review found misread."""
     shape = ShapeTest.shape
@@ -627,7 +661,7 @@ class RulingsHitsTest(Log):
     def test_ruling_with_a_parenthesis_inside(self):
         """Only the trailing (why) and (source) are cut off: a parenthesis before the wrong side keeps it."""
         self.assertEqual(entries.ruling_quotes('Settled: use "12 ms" (wall-clock), not "8 ms" (single run). (src)'),
-                         [("right", "12 ms", "12ms"), ("wrong", "8 ms", "8ms")])
+                         [("right", "12 ms", "12 ms"), ("wrong", "8 ms", "8 ms")])
         self.assertEqual(entries.ruling_quotes('Settled: do not use "X beat Y" (no run, not "beat"). (src)'),
                          [("do-not-use", "X beat Y", "x beat y")])
         self.assertEqual([q[0] for q in entries.ruling_quotes('Settled: use "A1" for the 2031 (Q3) launch, "B1" for'
@@ -651,6 +685,142 @@ class RulingsHitsTest(Log):
         self.assertIn("check: outputs/resumes/general against entries/2031-02-lamp.md:20; hit right"
                       " outputs/resumes/general.md:4 \"lamp\"", lines)
         self.assertIn("check: outputs/resumes/general against %s:21" % W_PATH, lines)   # "Sorter", a run of its title
+
+    # ---- scoped to the entries a run changed (#28) ----
+
+    def scoped_outputs(self):
+        """A target, a Reference report, an Archived report and an application folder, each using
+        Widget's wrong and do-not-use sides, a context and a right wording, and Lamp's right side."""
+        text = "Made it 2-10x faster, more throughput, deadlock-free, 820 ms; a lamp.\n"
+        self.write("outputs/resumes/backend.md", "# Backend\n\n| Claim | Entry section | Source |\n|---|---|---|\n"
+                   "| speed | Widget Sorter › Results | src |\n")
+        self.write("outputs/resumes/backend.tex", "\\item " + text)
+        self.write("outputs/reports/2031-01-02-bio.md", "# Bio\n\nKind: bio\n\n" + text)
+        self.write("outputs/reports/2031-01-03-bullets.md", "# Bullets\n\nKind: resume bullets\n"
+                   "Archived (user, 2031-01-04)\n\n- " + text)
+        self.write("outputs/applications/2031-02-01-acme-swe/provenance.md",
+                   "| Claim | Entry | Source |\n|---|---|---|\n| speed | entries/2031-01-widget.md › Results | src |\n")
+        self.write("outputs/applications/2031-02-01-acme-swe/resume.tex", "\\item " + text)
+
+    def test_scoped_to_the_given_entries_in_unsent_outputs(self):
+        self.scoped_outputs()
+        code, lines = self.run_tool("rulings-hits", W_PATH, "--root", self.root)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, [
+            "ruling: %s:21: Settled: use \"2–10x faster\", not \"throughput\" (wall-clock runs, not \"rate\"). (src)" % W_PATH,
+            "ruling: %s:22: Settled: use \"deadlock-free\" for resumes, \"deadlock-free but not starvation-free\" for"
+            " interviews (hot keys). (src)" % W_PATH,
+            "ruling: %s:23: Settled: do not use \"820 ms\" (no run shows it). (src)" % W_PATH,
+            # only wrong and do-not-use hits; the right and context ones, Lamp's and profile.md's are audit's
+            "check: outputs/resumes/backend against %s:21; hit wrong outputs/resumes/backend.tex:1 \"throughput\"" % W_PATH,
+            "check: outputs/resumes/backend against %s:23; hit do-not-use outputs/resumes/backend.tex:1 \"820 ms\"" % W_PATH,
+            "check: outputs/reports/2031-01-02-bio.md against %s:21; hit wrong outputs/reports/2031-01-02-bio.md:5"
+            " \"throughput\"" % W_PATH,
+            "check: outputs/reports/2031-01-02-bio.md against %s:23; hit do-not-use outputs/reports/2031-01-02-bio.md:5"
+            " \"820 ms\"" % W_PATH,
+            "left out: 2 frozen outputs (application folders and Archived reports, frozen once sent): audit reads them",
+            "OK: 2 outputs, 3 rulings, 4 hits"])
+
+    def wrong_hits(self, wrong, md=None, tex=None):
+        """The `check:` lines of a scoped run whose one ruling rules `wrong` out, over one target's files."""
+        self.write(W_PATH, entry(body="\n## Conflicts\n- Settled: use \"none of these\", not \"%s\" (why). (src)\n" % wrong))
+        for ext, text in (("md", md), ("tex", tex)):
+            self.write("outputs/resumes/general." + ext, text or "")
+        code, lines = self.run_tool("rulings-hits", W_PATH, "--root", self.root)
+        self.assertEqual(code, 0)
+        return [l.split("; ", 1)[1] for l in lines if l.startswith("check:")]
+
+    def test_a_date_in_a_range(self):
+        """Both ends of a range match, though a word follows the first one's year."""
+        for wrong in ("May 2031", "Aug 2031"):
+            for dash in ("–", "-", "to"):
+                self.assertEqual(self.wrong_hits(wrong, md="# General\n\nIntern, May 2031 %s Aug 2031\n" % dash),
+                                 ['hit wrong outputs/resumes/general.md:3 "%s"' % wrong], (wrong, dash))
+            self.assertEqual(self.wrong_hits(wrong, md="# General\n", tex="\\item Intern \\hfill May 2031 -- Aug 2031\n"),
+                             ['hit wrong outputs/resumes/general.tex:1 "%s"' % wrong], wrong)
+
+    def test_a_number_before_a_word(self):
+        """A number's space is matched whether a word or a unit follows; only the unit's may be left out."""
+        for wrong, text in (("Mar 2031", "Shipped in Mar 2031 the billing service"), ("top 10", "A top 10 finish"),
+                            ("production users", "Served 500 production users"), ("820 ms", "Cut 820ms off"),
+                            ("820ms", "Cut 820 ms off"), ("2000 ms", "Cut 2000ms off"), ("2000ms", "Cut 2000 ms off"),
+                            ("30%", "Cut 30 % off"), ("30 %", "Cut 30% off")):
+            self.assertEqual(self.wrong_hits(wrong, md=text + "\n"),
+                             ['hit wrong outputs/resumes/general.md:1 "%s"' % wrong], (wrong, text))
+        for wrong, text in (("May 2031", "Build May 20312"), ("820", "Cut 820ms off"), ("20 ms", "Cut 820 ms off"),
+                            ("820 m", "Cut 820 ms off")):
+            self.assertEqual(self.wrong_hits(wrong, md=text + "\n"), [], (wrong, text))   # whole words only
+
+    def test_a_row_names_a_title_with_a_number(self):
+        """A provenance cell that is a run of a title's words names its entry, a number at its edge included."""
+        self.write("entries/2031-02-lamp.md", entry(title="Summer 2031 internship: cut 820 ms", body="\n## Conflicts\n"
+                                                    "- Settled: do not use \"lantern\" (why). (src)\n"))
+        for cell in ("Summer 2031", "internship", "820ms", "cut 820 ms", "2031-02-lamp"):
+            self.write("outputs/resumes/general.md", "| Claim | Entry section | Source |\n|---|---|---|\n| a | %s › Results"
+                       " | src |\n" % cell)
+            lines = self.hits()
+            self.assertIn("check: outputs/resumes/general against entries/2031-02-lamp.md:20", lines, cell)
+            self.assertFalse([l for l in lines if l.startswith("unresolved:")], cell)
+
+    def test_scoped_to_an_entry_with_no_hit(self):
+        self.scoped_outputs()
+        code, lines = self.run_tool("rulings-hits", "entries/2031-02-lamp.md", "--root", self.root)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines, [   # a right side only: nothing to report
+            "ruling: entries/2031-02-lamp.md:20: Settled: both \"lamp\" and \"light\" are right (same). (src)",
+            "left out: 2 frozen outputs (application folders and Archived reports, frozen once sent): audit reads them",
+            "OK: 2 outputs, 1 rulings, 0 hits"])
+
+    def test_scoped_to_several_entries_and_none_with_rulings(self):
+        self.write("entries/2031-03-bare.md", entry(title="Bare"))
+        self.write("outputs/resumes/backend.tex", "\\item 820 ms\n")
+        code, lines = self.run_tool("rulings-hits", "entries/2031-03-bare.md", "--root", self.root)
+        self.assertEqual((code, lines), (0, ["OK: 1 outputs, 0 rulings, 0 hits"]))
+        code, lines = self.run_tool("rulings-hits", "entries/2031-02-lamp.md", W_PATH, "--root", self.root)
+        self.assertEqual(code, 0)
+        self.assertEqual([l.split(":")[0] + ":" + l.split(":")[1] for l in lines if l.startswith("ruling:")],
+                         ["ruling: entries/2031-02-lamp.md", "ruling: %s" % W_PATH] + ["ruling: %s" % W_PATH] * 2)
+        self.assertIn("check: outputs/resumes/backend against %s:23; hit do-not-use outputs/resumes/backend.tex:1"
+                      " \"820 ms\"" % W_PATH, lines)
+
+    def test_scoped_names_an_unreadable_file(self):
+        self.write("outputs/resumes/backend.tex", "\\item 820 ms\n")
+        self.write("outputs/reports/2031-01-03-latin.md", "caf\xe9".encode("latin-1"), "wb")
+        code, lines = self.run_tool("rulings-hits", W_PATH, "--root", self.root)
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[3:], [
+            "check: outputs/resumes/backend against %s:23; hit do-not-use outputs/resumes/backend.tex:1 \"820 ms\""
+            % W_PATH,
+            "unreadable: outputs/reports/2031-01-03-latin.md (not UTF-8 text: read it yourself against every ruling)",
+            "OK: 2 outputs, 3 rulings, 1 hits"])
+
+    def test_scoped_to_profile(self):
+        self.write("profile.md", "# Profile\n\n## Education\n\n### Conflicts\n"
+                   "- Settled: use \"Jun 2031\", not \"Mar 2031\" (the graduation date). (src)\n")
+        self.write("outputs/resumes/backend.tex", "\\item Expected Mar 2031\n")
+        want = ["ruling: profile.md:6: Settled: use \"Jun 2031\", not \"Mar 2031\" (the graduation date). (src)",
+                "check: outputs/resumes/backend against profile.md:6; hit wrong outputs/resumes/backend.tex:1 \"Mar 2031\"",
+                "OK: 1 outputs, 1 rulings, 1 hits"]
+        for arg in ("profile.md", os.path.join(self.root, "profile.md")):
+            self.assertEqual(self.run_tool("rulings-hits", arg, "--root", self.root), (0, want))
+        # beside an entry, both files' rulings are read; an entry alone leaves profile.md's out
+        code, lines = self.run_tool("rulings-hits", W_PATH, "profile.md", "--root", self.root)
+        self.assertEqual((code, [l for l in lines if l.startswith("check:")]), (0, want[1:2]))
+        code, lines = self.run_tool("rulings-hits", W_PATH, "--root", self.root)
+        self.assertEqual((code, [l for l in lines if "profile.md" in l]), (0, []))
+        # a line with one value per context rules a wording out only through its `not "<old>"`
+        line = "# Profile\n\n### Conflicts\n- Settled: use \"Jun 2031\" for jobs, \"Dec 2030\" for internships%s (moved). (src)\n"
+        for old, hits in (("", 0), (", not \"Mar 2031\"", 1)):
+            self.write("profile.md", line % old)
+            code, lines = self.run_tool("rulings-hits", "profile.md", "--root", self.root)
+            self.assertEqual((code, lines[-1]), (0, "OK: 1 outputs, 1 rulings, %d hits" % hits))
+
+    def test_scoped_takes_entries_and_profile_only(self):
+        for arg in ("direction.md", "stories.md"):
+            self.write(arg, "# X\n")
+            code, lines = self.run_tool("rulings-hits", arg, "--root", self.root)
+            self.assertEqual(code, 2)
+            self.assertTrue(lines[0].startswith("FAIL: not an entry of"), lines)
 
 
 class RefsTest(Log):
@@ -2947,6 +3117,22 @@ class ConsolidateHelpersTest(WriteLog):
         return self.tool("split", BIG, "--phase", "Prototype", "--cut", "2029-03:scale:Scale-up", "--today",
                          "2031-04-20", *more)
 
+    def test_diff_leaves_the_templates_comments_out_of_the_list(self):
+        self.write(BIG, self.read(BIG).replace("who you helped. -->", "who you helped. Sam said it saved 40%. -->"))
+        self.commit("a fact inside a comment")
+        for path in (BIG, SOLO):
+            self.write(path, re.sub(r"<!--.*?-->\n", "", self.read(path), flags=re.S))
+        self.write(BIG, self.read(BIG).replace("## Context\nGAP:\n", "## Context\nWidgets jammed.\n"))
+        code, lines = self.tool("diff", BIG, SOLO)
+        self.assertEqual(code, 0, lines)
+        rules = [l for l in lines if l.startswith("rule: template comments: ")]
+        self.assertEqual([r.split(": ")[2] for r in rules], [BIG, SOLO])
+        review = self.read(".build/diff/2028-01-big.review.md")
+        self.assertEqual([l[2:60] for l in review.splitlines() if "<!--" in l],   # the user's words stay in the list
+                         ["<!-- Feedback received, disagreements, persuading or being"[:58]])
+        self.assertIn("Widgets jammed.", review)
+        self.assertIn("-<!-- ", self.read(".build/diff/2028-01-big.diff"))   # the full diff has them
+
     def test_split_writes_the_parts_and_their_rows(self):
         code, lines = self.split("--cut", "2030-01-15:launch:Launch")
         self.assertEqual(code, 0, lines)
@@ -3320,7 +3506,7 @@ class ConsolidateHelpersTest(WriteLog):
         code, lines = self.tool("diff", BIG, "--review")
         self.assertEqual(code, 2, lines)
         self.assertEqual(len([l for l in lines if l.startswith("FAIL no rule: ")]), 2, lines)   # changed and deleted; added needs none
-        self.fill_rules({"deleted: ": "duplicate of ## Context", "changed: ": "merge: with the deleted line"})
+        self.fill_rules({"deleted: ": "duplicate: ## Context", "changed: ": "merge: with the deleted line"})
         code, lines = self.tool("diff", BIG, "--review")
         self.assertEqual(code, 0, lines)
         block = lines[lines.index("```review") + 1:]
@@ -3329,7 +3515,7 @@ class ConsolidateHelpersTest(WriteLog):
         self.assertEqual(block[0], "changes: 1 changed, 1 deleted, 2 added")
         # in file order: the rewritten line comes first
         self.assertRegex(block[1], r"^merged: %s:21 \(## One line\): merge: with the deleted line$" % BIG)
-        self.assertRegex(block[2], r"^deleted: %s:23 \(## One line\): duplicate of ## Context$" % BIG)
+        self.assertRegex(block[2], r"^deleted: %s:23 \(## One line\): duplicate: ## Context$" % BIG)
         self.assertEqual(len(block), 3, block)
         self.assertFalse(any("word" in l or "Old line" in l for l in block), block)
         self.assertIn("review file: .build/diff/2028-01-big.review.md", lines)
@@ -3355,6 +3541,360 @@ class ConsolidateHelpersTest(WriteLog):
         self.assertEqual(code, 2, lines)
         self.assertEqual([l.split(":")[0] for l in lines], ["FAIL other entries", "next"])
         self.assertEqual(self.tool("diff", BIG, "--review", "--paste")[0], 2)
+
+    SORTER = ("- The sorter checks both belts, because with one belt it jams again after every pause: 7 full jams in 240 s"
+              " against 1. (widgets@0123abc4:notes/belts.md:12)")
+
+    def reviewed(self, old, new, rule="other: reworded", extra=()):
+        """Commit BIG with old in its first section, rewrite it as new, give each change rule, and
+        return diff --review's (code, lines, block)."""
+        pad = " ".join("pad%d" % k for k in range(310))   # over PASTE_WORDS: the list goes to a review file
+        text = self.read(BIG)
+        self.assertIn("GAP:\n", text)
+        self.write(BIG, text.replace("GAP:\n", old + "\n\n" + pad + "\n", 1))
+        self.commit("long line")
+        self.write(BIG, self.read(BIG).replace(old, new).replace(pad, pad + " more"))
+        self.tool("diff", BIG)
+        self.fill_rules(rule if isinstance(rule, dict) else {"": rule})
+        return self.review(*extra)
+
+    def review(self, *extra):
+        code, lines = self.tool("diff", BIG, "--review", *extra)
+        block = lines[lines.index("```review") + 1:] if "```review" in lines else []
+        return code, lines, block[:block.index("```")] if block else []
+
+    def test_review_lists_a_number_a_rewritten_line_lost(self):
+        """#73: a number cut from a rewritten line was only in the count of changed lines. A bare 7
+        elsewhere in the entry does not hold `7 full jams`."""
+        code, lines, block = self.reviewed(
+            self.SORTER + "\n- Another belt ran for 7 s.",
+            self.SORTER.replace(": 7 full jams in 240 s against 1", "") + "\n- Another belt ran for 7 s.")
+        self.assertEqual(code, 0, lines)
+        cut = [l for l in block if l.startswith("cut: ")]
+        self.assertEqual(len(cut), 1, block)
+        self.assertRegex(cut[0], r"^cut: %s:\d+ \(## One line\): .*7 full jams in 240 s against 1.* \(other: reworded\)$" % BIG)
+        self.assertEqual(block[1], cut[0])   # before the deleted and merged lines
+
+    def test_review_lists_no_number_the_entry_still_holds(self):
+        code, lines, block = self.reviewed(self.SORTER, "- The sorter checks both belts.\n\nWith one belt: 7 full jams in 240 s"
+                                                        " against 1, and it jams again after every pause.")
+        self.assertEqual((code, [l for l in block if l.startswith("cut: ")]), (0, []), lines)
+
+    def test_review_lists_the_words_a_rewritten_line_lost(self):
+        """#73: a clause with no number, cut into pieces by the words the rewrite keeps."""
+        code, lines, block = self.reviewed(
+            "- Read the belt fix for hours before it went out; asked for a scan of every helper name, and objected to"
+            " comments that could go stale and mislead people.",
+            "- Read the belt fix for hours before it went out; and had its helper comments tightened.",
+            "merge: shortened")
+        cut = [l for l in block if l.startswith("cut: ")]
+        self.assertEqual(len(cut), 1, block)
+        self.assertIn("scan of every", cut[0])
+        self.assertIn("could go stale and mislead people", cut[0])
+        self.assertTrue(any(l.startswith("merged: ") for l in block), block)
+
+    def test_review_leaves_out_sources_and_small_rewordings(self):
+        code, lines, block = self.reviewed(
+            "- The belt fix shipped after a review. (user, 2031-04-20 17:14; agent-2031-04-20-belts U12; `0123abc`;"
+            " [notes](https://example.invalid/notes/42))",
+            "- The belt fix went out after a review. (agent-2031-04-21-belts U3)")
+        self.assertEqual((code, [l for l in block if l.startswith("cut: ")]), (0, []), lines)
+
+    def test_review_lists_a_number_a_merge_lost(self):
+        """A merged or duplicate line says its fact stays, so a number gone with it is a cut; a line
+        deleted as held is on the list already, with its source."""
+        old = "- Belts ran at 340 widgets an hour.\n- Belts were blue, model 5561."
+        code, lines, block = self.reviewed(old, "- Belts ran.", {":21 ": "merge: with the belt line", ":22 ": "merge: with the belt line",
+                                                                 "": "other: padding"})
+        cut = " ".join(l for l in block if l.startswith("cut: "))
+        self.assertIn("5561", cut, block)
+        self.assertIn("340", cut, block)
+        self.fill_rules({"deleted: ": 'held: notes/belts.md: "blue, model 5561"'})
+        code, lines, block = self.review()
+        self.assertEqual(code, 0, lines)
+        self.assertNotIn("model 5561 (held", " ".join(l for l in block if l.startswith("cut: ")))
+
+    def test_review_lists_a_held_detail_whose_words_stand_elsewhere(self):
+        """A `held:` rule says a detail left the line, so what the line lost is on the list, also when
+        another section holds each of its words; with any other rule the entry still holds them."""
+        elsewhere = "\n- The wide door has a gate, and one guard also covers the belt over there."
+        old = "- The sorter stops for each jam: the guard over a wide belt also covers the gate. (notes/belts.md:12)" + elsewhere
+        new = "- The sorter stops for each jam. (notes/belts.md:12)" + elsewhere
+        rules = {"changed: ": 'held: notes/belts.md:12: "belt guard covers gate"', "": "other: padding"}
+        code, lines, block = self.reviewed(old, new, rules)
+        cut = [l for l in block if l.startswith("cut: ")]
+        self.assertEqual((code, len(cut)), (0, 1), lines)
+        self.assertRegex(cut[0], r"^cut: %s:\d+ \(## One line\): the guard over a wide belt also covers the gate\."
+                                 r" \(held: notes/belts\.md:12: " % BIG)
+        self.fill_rules({"changed: ": "other: reworded", "": "other: padding"})
+        code, lines, block = self.review()
+        self.assertEqual((code, [l for l in block if l.startswith("cut: ")]), (0, []), lines)
+
+    def test_a_held_change_lists_only_a_detail_that_left(self):
+        def cut(old, new, more=""):
+            now = new + "\n" + more
+            return entries.cut_parts(old, new, entries.held_words(now), entries.whole_words(now))
+        words = "Every filter that drops trays was empty."
+        two = "- Holds 40 belts. The filter drops empty trays."
+        self.assertEqual(cut(two, "- Holds 40 belts.", words), ["The filter drops empty trays."])
+        # it went to a line of its own, alone or beside a detail that left
+        moved = "- The filter drops empty trays. " + words
+        self.assertEqual(cut(two, "- Holds 40 belts.", moved), [])
+        self.assertEqual(cut(two + " Every tray that was empty drops.", "- Holds 40 belts.", moved), ["Every tray that was empty drops."])
+        # a line that lost its source, or a few words of its wording
+        cited = "(user, 2031-04-20) The user said a commit was in belts.md:12, which introduced it."
+        for old, new in (("- Holds 40 belts. (user, 2031-04-20)", "- Holds 40 belts. (chat-2031-04-21-belts U3)"),
+                         ("- Commit `0123abc` holds 40 belts (belts.md:12).", "- It holds 40 belts."),
+                         ("- It introduced a belt which holds 40.", "- It added a belt that holds 40.")):
+            self.assertEqual(cut(old, new, cited), [], old)
+        # Chinese: "the test's report is done; it took three days", reworded with its last clause gone
+        done, days = "\u6e2c\u8a66\u7684\u5831\u544a\u5b8c\u6210\u4e86", "\u82b1\u4e86\u4e09\u5929"
+        self.assertEqual(cut("- %s %s" % (done, days), "- " + done.replace("\u7684", ""), "\u7684 " + days[::-1]), [days])
+
+    def test_cut_parts(self):
+        def cut(old, new, held):
+            return entries.cut_parts(old, new, entries.held_words(held))
+        self.assertEqual(cut("ran 16 of 20 times", "ran often", "ran often, 16 belts"), ["16 of 20 times"])
+        self.assertEqual(cut("27/27 tests in 3 s", "tests", "tests"), ["27/27", "in 3 s"])
+        self.assertEqual(cut("closes [#12](https://example.invalid/12)", "closes it", "closes it; see #12"), [])
+        self.assertEqual(cut("closes [#12](https://example.invalid/12)", "closes it", "closes it"), ["[#12]"])
+        self.assertEqual(cut("see lib/belts.py at 0123abc (user, 2031-04-20 17:14; chat-2031-04-20-belts U12, A3)", "see it",
+                             "see it"), [])
+        # a fact shaped like a source is a fact
+        for fact in ("the A100 and T4 cards", "costs $40/month", "500/day", "12500000 rows", "launched in 2031-06"):
+            self.assertEqual(len(cut(fact + " here", "here", "here")), 1, fact)
+        # a name and a lost caveat, in a loss too short to list for its words
+        self.assertEqual(cut("- **I led:** the fix, with help from Ana Lopez", "- **I led:** the fix", "- **I led:** the fix"),
+                         ["with help from Ana Lopez"])
+        self.assertEqual(cut("It ran but never in production", "It ran in production", "It ran in production; not here, never there"),
+                         ["but never"])
+        self.assertEqual(cut("- The belts ran. They jammed.", "- Belts jammed.", "- Belts jammed."), [])   # a sentence's capital
+        # the same number, written another way
+        for held in ("ran 340 widgets", "ran ~340 widgets", "ran 340\uff0c"):
+            self.assertEqual(cut("ran at ~340 for long", "ran for long", held), [], held)
+        self.assertEqual(cut("took 240s", "took long", "took 240 s"), [])
+        self.assertEqual(cut("took 240 s", "took long", "took 240s"), [])
+        self.assertEqual(cut("the belts jam at 340 an hour", None, "belts jam"), ["jam at 340 an hour"])
+        # a clause dropped whole, most of its words still in the entry
+        clause = "asked for a scan of every new belt against existing ones, and"
+        self.assertEqual(cut("Read the fix for hours; %s objected to notes" % clause, "Read the fix for hours; objected to notes",
+                             "Read the fix for hours; objected to notes on every new belt"), [clause])
+        merged = "read the belts change for hours and objected to stale misleading comments"
+        self.assertEqual(cut(merged, None, "the belts change"), ["read the belts change for hours and objected to stale misleading comments"])
+        self.assertEqual(cut(merged, None, merged.replace("for hours", "slowly")), [])
+        self.assertEqual(cut("\u8f38\u9001\u5e36\u5361\u4f4f\u4e86 7 \u6b21", "\u8f38\u9001\u5e36\u5361\u4f4f\u4e86",
+                             "\u8f38\u9001\u5e36\u5361\u4f4f\u4e86 7 \u5929"), ["7 \u6b21"])
+
+    def test_review_reads_a_moved_fact_in_the_series_other_part(self):
+        """A fact a split moved to a part is not lost."""
+        self.write(BIG, self.read(BIG).replace("GAP:\n", "The belts ran at 340 widgets an hour in the first year of the shop.\n", 1))
+        self.commit("a fact")
+        paths = [BIG, "entries/2029-06-solo.md"]
+        old = [{"kind": "changed", "where": BIG + ":21 (## One line)", "rule": "other: x", "new": ["The belts ran."],
+                "old": ["The belts ran at 340 widgets an hour."]}]
+        for path, series in zip(paths, ("big", "big")):
+            text = re.sub(r"(?m)^series:.*$", "series: " + series, self.read(path))
+            self.write(path, text.replace("in the first year of the shop", "") if path == BIG else text)
+        self.write(BIG, self.read(BIG).replace("The belts ran at 340 widgets an hour .", "The belts ran."))
+        self.assertEqual([l[0] for l in entries.review_lines(self.root, paths, old)[0]], ["cut"])
+        self.write(paths[1], self.read(paths[1]) + "\nThe belts ran at 340 widgets an hour.\n")
+        self.assertEqual(entries.review_lines(self.root, paths, old)[0], [])
+        self.write(paths[1], re.sub(r"(?m)^series:.*$", "series:", self.read(paths[1])))   # another entry of the batch
+        self.assertEqual([l[0] for l in entries.review_lines(self.root, paths, old)[0]], ["cut"])
+
+    def test_review_refuses_a_rule_with_no_kind_or_no_quote(self):
+        """#73: `held in the README` was written with the README unopened."""
+        old, new, was = "Old line one.\n\nAnother old line.", "", self.read(BIG)
+        for rule, fail in (("held in the README", "FAIL rule kind"), ("does not belong", "FAIL rule kind"),
+                           ("held: the README", "FAIL no quote"), ('held: the README: "short"', "FAIL no quote"),
+                           ('held: the README: "\u5361\u4f4f\u4e86"', "FAIL no quote")):
+            with self.subTest(rule=rule):
+                code, lines, _ = self.reviewed(old, new, rule)
+                self.assertEqual(code, 2, lines)
+                self.assertTrue(lines[0].startswith(fail + ": "), lines)
+                self.assertTrue(lines[-1].startswith("next: "), lines)
+            self.write(BIG, was)
+            self.commit("as it was")
+        for rule in ('Held: the README: "7 jams"', 'held: the README: \u201c\u8f38\u9001\u5e36\u5361\u4f4f\u201d'):
+            code, lines, block = self.reviewed(old, new, rule)
+            self.assertEqual(code, 0, lines)
+            self.write(BIG, was)
+            self.commit("as it was")
+
+    def test_review_takes_any_rule_on_a_move(self):
+        """The review file asks no rule of a moved: change, and refuses none."""
+        sections = entries.read_review("### 1. moved: %s:21 -> %s:40\n\nOld:\n> - A fact.\n\nRule: moved to Results\n" % (BIG, BIG))[0]
+        self.assertEqual([(s["kind"], s["rule"]) for s in sections], [("moved", "moved to Results")])
+        self.reviewed("Old line one.\n\nAnother old line.", "", "other: gone")
+        path = ".build/diff/2028-01-big.review.md"
+        self.write(path, self.read(path) + "\n### 99. moved: %s:21 -> %s:40\n\nOld:\n> - A fact.\n\nRule: moved to Results\n" % (BIG, BIG))
+        self.assertEqual(self.review()[0], 0)
+
+    def test_review_again_names_each_cut_word_still_gone(self):
+        """#77: some of a line's cut words put back, and the rest, too few to list by themselves,
+        stood only on a `no longer: cut:` line, as if they were back too."""
+        start = "- Tools: all of them stay on one long wide bench beside the door, "
+        old = start + "a caliper, sorting by belts and by chutes, putty, a ratchet and OpenGate."
+        rules = {"changed: ": 'held: notes/tools.md: "a ratchet and putty"', "": "other: padding"}
+        def again(new, more=""):
+            self.write(BIG, re.sub(r"(?m)^- Tools: .*$(\n- More.*$)?", start + new + more, self.read(BIG)))
+            self.tool("diff", BIG)
+            self.fill_rules(rules)
+            code, lines, block = self.review("--again")
+            self.assertEqual(code, 0, lines)
+            return [re.sub(r" \(held: .*", "", l.replace(BIG, "")) for l in block if "cut" in l.split(":")[0] or l.startswith("no longer")]
+        self.reviewed(old, start + "a caliper.", rules)
+        code, lines, block = self.review()
+        self.assertEqual(code, 0, lines)
+        first = [re.sub(r" \(held: .*", "", l.replace(BIG, "")) for l in block if l.startswith("cut: ")]
+        self.assertEqual(len(first), 1, block)
+        self.assertRegex(first[0], r"^cut: :\d+ \(## One line\): sorting by belts and by chutes, putty, a ratchet and OpenGate\.$")
+        at = first[0].split("): ")[0][len("cut: "):] + "): "
+        self.assertEqual(again("a caliper."), [])
+        self.assertEqual(again("a caliper, a ratchet, putty and OpenGate."), ["cut now: %ssorting by belts and by chutes," % at])
+        self.assertEqual(again("a caliper, sorting by belts and by chutes, a ratchet and OpenGate."), ["cut now: %sputty," % at])
+        # in another line of the entry (which the block shows as new text), or all of it back
+        self.assertEqual(again("a caliper, sorting by belts and by chutes, a ratchet and OpenGate.", "\n- More: putty."),
+                         ["cut now: %sputty," % at])
+        self.assertEqual(again("a caliper; sorting by belts and by chutes, putty, a ratchet and OpenGate."), ["no longer: " + first[0]])
+
+    def test_still_cut_names_what_the_entry_lacks(self):
+        """old's first and second rewrite, each with the entry's other lines: the second list's parts."""
+        def cut(old, first, second, more="", later=None, held=True):
+            then, now = "%s\n%s" % (first or "", more), "%s\n%s" % (second or "", more if later is None else later)
+            def spans(new, text):
+                return entries.cut_spans(old, new, entries.held_words(text), entries.whole_words(text) if held and new else None)
+            a = spans(first, then)
+            shown = {"spans": a, "gone": entries.words_cut(old, a, entries.held_words(then)),
+                     "line": None if first is None else entries.whole_words(first)}
+            b = entries.still_cut(old, second, spans(second, now), shown, entries.held_words(now))
+            return [entries.cut_text(old)[x:y] for x, y in b]
+        elsewhere = "- Elsewhere: by hand, at night, in the lab, but slow, with a door."
+        gate = "The gate was not slow and held for two weeks, but not with OpenGate, by Ana Lopez."
+        # nothing changed; then a part back, and the rest whole: its `not` too, its words all over the entry
+        self.assertEqual(cut(gate, gate[:44] + ".", gate[:44] + ".", elsewhere), ["but not with OpenGate, by Ana Lopez."])
+        self.assertEqual(cut(gate, gate[:44] + ".", gate[:44] + ", by Ana Lopez.", elsewhere), ["but not with OpenGate,"])
+        self.assertEqual(cut(gate, gate[:44] + ".", gate, elsewhere), [])
+        lab = "The gate was fixed for two long weeks and then held, in the lab by hand with Ana Lopez."
+        self.assertEqual(cut(lab, lab[:51] + ".", lab[:51] + " with Ana Lopez.", elsewhere), ["in the lab by hand"])
+        # short words only, a name in brackets, and a source, which is no cut
+        self.assertEqual(cut("It held, in the lab, with Ana Lopez.", "It held.", "It held, with Ana Lopez.", elsewhere), ["in the lab,"])
+        self.assertEqual(cut("It held (AWS), with putty.", "It held.", "It held, with putty."), ["(AWS),"])
+        self.assertEqual(cut("It held with Ana Lopez (notes-2031-04-20 T4).", "It held.", "It held with Ana Lopez."), [])
+        # a caveat or a name put back on another line is not this one's; nor is a line's other `not`
+        two = "The gate is not safe to use at night, and does not close by itself."
+        self.assertEqual(cut(two, "The gate is safe to use at night.", "The gate is safe to use at night, and does not close by itself."), ["not"])
+        for old, new, other in (("The gate ran, but not at night.", "The gate ran.", "The belt ran, but not at night."),
+                                ("The gate is not safe to use.", "The gate is safe to use.", "Mind the step and do not slip."),
+                                ("Only the gate ran.", "The gate ran.", "Only the belt ran."),
+                                ("It held, with Ana Lopez.", "It held.", "The belt ran, with Ana Lopez.")):
+            first = cut(old, new, new)
+            self.assertEqual(len(first), 1, old)
+            self.assertEqual(cut(old, new, new, "", other), first, old)
+        night = "The gate ran, but not at night, and not by hand."
+        self.assertEqual(cut(night, "The gate ran.", "The gate ran, but not at night.", elsewhere), ["and not by hand."])
+        # a number whose line came back with another fact beside it
+        self.assertEqual(cut("It had 7 jams in 240 s", "It ran", "It had 7 pauses in 240 s", "Few jams."), ["jams"])
+        # a line changed at the first look and deleted at the second
+        self.assertEqual(cut("The gate ran but not at night.", "The gate ran.", None, elsewhere), ["but not at night."])
+        # a deleted line whose words went to another line, in other words
+        old = "read the belts change for hours and objected to stale misleading comments"
+        self.assertEqual(cut(old, None, None, "the belts change", old.replace("stale ", "")), ["objected to stale misleading comments"])
+        self.assertEqual(cut(old, None, None, "the belts change", "for hours read the belts change; stale, misleading comments objected to"), [])
+
+    def test_review_again_keeps_a_cut_line_when_only_its_rule_changed(self):
+        old = "- The gate on the wide door held for two long weeks. The crew cleaned chutes with putty every morning."
+        more = "\n- Every crew has putty, and a morning. They cleaned the chutes, with care."
+        code, lines, block = self.reviewed(old + more, old[:51] + more, {"changed: ": 'held: notes/crew.md: "putty every morning"',
+                                                                            "": "other: padding"})
+        self.assertEqual((code, len([l for l in block if l.startswith("cut: ")])), (0, 1), lines)
+        self.fill_rules({"changed: ": "other: not needed", "": "other: padding"})
+        code, lines, block = self.review("--again")
+        self.assertRegex("\n".join(block), r"(?m)^cut now: .*: The crew cleaned chutes with putty every morning\. \(other: not needed\)$")
+        self.assertNotIn("no longer: cut", "\n".join(block))
+        # a list an older Engine saved cannot say what is still cut: the whole list is shown again
+        path = os.path.join(self.root, ".build", "diff", "2028-01-big.shown.json")
+        shown = json.loads(self.read(".build/diff/2028-01-big.shown.json"))
+        del shown["cuts"]
+        self.write(".build/diff/2028-01-big.shown.json", json.dumps(shown))
+        code, lines, _ = self.review("--again")
+        self.assertEqual((code, lines[0].split(":")[0]), (2, "FAIL nothing shown"), lines)
+        self.assertIn("without --again", lines[-1])
+
+    def test_review_joins_the_lines_that_share_a_rule(self):
+        old = "\n".join("- Old fact %s." % c for c in "abcde")
+        code, lines, block = self.reviewed(old, "", {":23 ": "duplicate: ## Context", "deleted: ": "superseded: the belts went",
+                                                     "": "other: padding"})
+        self.assertEqual(code, 0, lines)
+        self.assertEqual([l for l in block if l.startswith("deleted: ")],
+                         ["deleted: %s:21-22, 24-25 (## One line): superseded: the belts went" % BIG,
+                          "deleted: %s:23 (## One line): duplicate: ## Context" % BIG])
+
+    def test_review_again_shows_only_what_changed_since_the_list(self):
+        """#73: a one-line correction pasted the whole list again. The base is the last plain
+        --review, so a second correction still shows the first."""
+        old = "- Old fact a.\n- Old fact b.\n- Old fact c."
+        code, lines, block = self.reviewed(old, "- A new line about the belts and how they ran.", "superseded: the belts went")
+        self.assertEqual(code, 0, lines)
+        code, lines, block = self.review("--again")
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(len(block), 2, block)
+        self.assertRegex(block[1], r"^as shown before: (\d+) of the list's \1 changes, and every new text$")
+        self.write(BIG, self.read(BIG).replace("- A new line about the belts and how they ran.",
+                                               "- Old fact b.\n- A new line about the belts and how they jammed."))
+        self.tool("diff", BIG)
+        self.fill_rules({"": "superseded: the belts went"})
+        for turn in range(2):
+            code, lines, block = self.review("--again")
+            self.assertEqual(code, 0, lines)
+            text = "\n".join(block)
+            self.assertRegex(text, r"no longer: deleted: %s:\d+ \(## One line\): superseded: the belts went" % BIG)
+            self.assertRegex(text, r"reworded: .* they ran\. => .* they jammed\.")
+            if turn:
+                self.assertRegex(text, r"text now in: %s:\d+ \(## One line\): - A second correction\." % BIG)
+            self.write(BIG, self.read(BIG).replace("- Old fact b.\n", "- Old fact b.\n- A second correction.\n"))
+            self.tool("diff", BIG)
+            self.fill_rules({"": "superseded: the belts went"})
+        # the same text sent to another section: where a fact stands can say who did it
+        self.write(BIG, self.read(BIG).replace("- A second correction.\n", "") + "\n- A second correction.\n")
+        self.tool("diff", BIG)
+        code, lines, block = self.review("--again")
+        self.assertRegex("\n".join(block), r"text now in: %s:\d+ \(## Pending\): - A second correction\." % BIG)
+        self.assertEqual(self.review()[0], 0)
+        self.write(BIG, self.read(BIG).replace("\n- A second correction.\n", "").replace("- Old fact b.\n", "- Old fact b.\n- A second correction.\n"))
+        self.tool("diff", BIG)
+        code, lines, block = self.review("--again")
+        self.assertRegex("\n".join(block), r"now at: %s:\d+ \(## One line\), not %s:\d+ \(## Pending\): - A second correction\." % (BIG, BIG))
+        # a rule the correction cleared: the way on keeps --again, so the list the user saw stays the base
+        self.write(BIG, self.read(BIG).replace("pad0 ", "pad0 pad0 "))
+        self.tool("diff", BIG)
+        code, lines, _ = self.review("--again")
+        self.assertEqual(code, 2, lines)
+        self.assertTrue(lines[-1].endswith("Then run diff --review --again again"), lines)
+        # another Log file and a new excerpt, which the block only counts
+        self.fill_rules({"": "superseded: the belts went"})
+        self.write("direction.md", self.read("direction.md") + "\nA line of another file.\n") if os.path.exists(
+            os.path.join(self.root, "direction.md")) else None
+        self.write("sources/notes/2031-04-20-chat.md", "An excerpt.\n")
+        self.tool("diff", BIG)
+        code, lines, block = self.review("--again")
+        self.assertEqual(code, 0, lines)
+        self.assertRegex("\n".join(block), r"text now in: sources/notes/2031-04-20-chat\.md: new file [0-9a-f]{12}")
+        # an excerpt committed between the two looks, as a cleanup run does: the list still holds
+        self.git("add", "sources/notes/2031-04-20-chat.md")
+        self.git("commit", "-q", "-m", "excerpt", "--", "sources/notes/2031-04-20-chat.md")
+        self.tool("diff", BIG)
+        code, lines, block = self.review("--again")
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(block[1].startswith("as shown before: "), block)
+        self.commit("the change")   # a list shown before a commit of the entry is no base for the next change
+        self.write(BIG, self.read(BIG).replace("pad0 ", "").replace("pad1 ", ""))
+        self.tool("diff", BIG)
+        self.fill_rules({"": "other: padding"})
+        code, lines, _ = self.review("--again")
+        self.assertEqual(code, 2, lines)
+        self.assertTrue(lines[0].startswith("FAIL nothing shown: "), lines)
+        self.assertEqual(self.tool("diff", BIG, "--again")[0], 2)
 
     def test_diff_small_change_writes_no_review_file(self):
         """#667: a change the list can hold in chat keeps today's paste, and removes a review file an
@@ -3580,10 +4120,11 @@ class EntryChanges(unittest.TestCase):
     """The per-entry git log application.py stale and story-stale share (#661)."""
     def test_changes_uncommitted_and_gone(self):
         root = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, root, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))
+        self.addCleanup(entries.logfiles.rmtree, root)
         git = lambda *a: subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.com"]
                                         + list(a), check=True, capture_output=True, encoding="utf-8").stdout
         git("init", "-q")
+        entries.logfiles.no_maintenance(root)   # a commit starts git's maintenance too: none left running at tearDown
         os.makedirs(os.path.join(root, "entries"))
         path = os.path.join(root, "entries", "2025-01-a.md")
         with open(path, "w", encoding="utf-8") as f:

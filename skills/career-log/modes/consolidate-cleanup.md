@@ -1,0 +1,14 @@
+# Cleanup run
+
+The order [consolidate](consolidate.md) works in when the user asks to clean up or trim entries that have grown, several or the whole Log. Step numbers with no file name are this file's.
+
+1. **Survey, changing no entry.** Read whole each entry the user named, or every entry file when they named none, and judge it by consolidate's two tests and its step 2 (*Condense*, *Check what time has changed*). Save one table to `.build/cleanup-<YYYY-MM-DD>.md` and show it whole in the chat, the largest saving first: the entry, its size (the tokens `python3 -I <root>/tools/entries.py list --root <root>` prints), what is too much in it, by section, and the estimated saving. Say below it that the real saving is usually about three quarters of the estimate, since a detail no other source holds stays. Done when every entry read has a row, one with nothing to cut included.
+2. **The user picks the scope.** Recommend one, say that an entry left out stays valid as it is, and wait for their reply.
+3. **Save the user's words in the scope first.** Transcripts are deleted after about 30 days, perhaps before a later batch reaches them. Run `find` ([../excerpts.md](../excerpts.md)) once with a phrase of every quote, session citation and `(user, …)` fact in these entries that has no excerpt key, and read the turns around each hit: they often hold a fact the entry lacks, which goes into the entry in its batch. Write the excerpts and commit them now, ahead of the lines that will cite them: `python3 -I <root>/tools/sync.py commit "excerpt(<slugs>): <summary>" -- <file>...`. Done when each of them has an excerpt or a `not found`; with none, go on.
+4. **Work in batches** of about three entries, in the scope's order. Each batch is one bulk change, finished before the next starts:
+   - consolidate steps 1 to 4 on each entry, each round of step 3's questions for the whole batch in one message, under each entry's name;
+   - consolidate step 5 once for the batch, naming all its entries in one `diff` (and one `diff --review`). The message also holds what `python3 -I <root>/tools/sync.py status` prints, and the user's yes to it is the batch's bulk yes;
+   - consolidate step 6 on each entry, then `python3 -I <root>/tools/sync.py settle commit --subject "consolidate(<slugs>): <summary>"`, with the slug of every entry of the batch. Tell the user the batch's real saving and which entries are left. They may stop after any batch; what is left stays as it is.
+5. **Close** once, after the last batch: consolidate steps 8 and 9. The last message gives each entry's size before and after, and the details that stay because no durable source holds them.
+
+Done when every entry in the scope is committed or the user stopped, each batch met consolidate's Done when, and the last message gives the sizes.

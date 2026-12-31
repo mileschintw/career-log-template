@@ -45,6 +45,8 @@
 
 兩個版本之間，Engine repo 會發布 **Dev build**：它的 [`builds`](https://github.com/mileschintw/career-log-engine/tree/builds) 分支上的 tag `v<next version>-dev.<n>`。沒有任何一個保證穩定。
 
+**你自己的規則還是你的。** 你對條目怎麼寫、agent 怎麼做事的規則放在 [direction.md](direction.md)，升級不會換掉它，而且這些規則優先於 skill 的規則。某個版本改了 agent 的寫法或做法時，agent 會拿這些改動和你的規則比對（不管規則寫在哪裡：你改過的檔案、agent 自己的記憶），每一條不同的都會問你：保留你的、改用新版本的，或兩者混合。
+
 你改過的 Engine 檔會怎樣：
 
 - **你編輯過的檔案**會被換成新版本的。接著 agent 會一個檔案一個檔案問你要不要把你的修改合併回去，並讓你看每一處合併後的改動落在哪裡。你的版本也留在 git 歷史裡。

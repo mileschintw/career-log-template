@@ -4,7 +4,8 @@ built in a temporary directory.
 
   python3 -I tools/tests/test_logfiles.py
 """
-import ast, datetime, importlib.util, os, re, shutil, subprocess, sys, tempfile, time, unittest
+import ast, datetime, importlib.util, os, re, shutil, stat, subprocess, sys, tempfile, time, unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOOL = os.path.join(HERE, "..", "logfiles.py")
@@ -287,8 +288,9 @@ class Files(unittest.TestCase):
 class Git(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.root, True)
+        self.addCleanup(logfiles.rmtree, self.root)
         self.run_git("init", "-q", "-b", "main")
+        logfiles.no_maintenance(self.root)   # it commits and pushes: no maintenance left running at cleanup
 
     def run_git(self, *args, cwd=None):
         subprocess.run(["git", "-C", cwd or self.root] + list(args), check=True, capture_output=True)
@@ -341,8 +343,9 @@ class Git(unittest.TestCase):
         self.assertIsNone(logfiles.default_branch(self.root))
         self.assertIsNone(logfiles.set_default_branch(self.root))   # no origin
         remote = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, remote, True)
+        self.addCleanup(logfiles.rmtree, remote)
         self.run_git("init", "-q", "--bare", "-b", "trunk", cwd=remote)
+        logfiles.no_maintenance(remote)   # it receives a push
         self.run_git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty",
                      "-m", "x")
         self.run_git("remote", "add", "origin", remote)
@@ -707,6 +710,62 @@ def hand_html_parsers(source):
     return sorted(found)
 
 
+class OneVersionForm(unittest.TestCase):
+    """#22: the forms of a version are tools/upgrade.py's SEMVER and VERSION, with upgrade.key their
+    order; maintainer/devbuild.py and tools/check.py take them. A version form's regex in another tool
+    fails, printing the file, the line and what to use instead: here for tools/*.py, and in
+    maintainer/tests/test_devbuild.py, which the checks run on a change to maintainer/, for
+    maintainer/*.py. tools/export-template.sh writes the form in sh, the one copy by hand (a shell
+    script cannot import it): tests/test_upgrade.py's VERSION_SAMPLES hold it the same."""
+
+    def test_no_tool_writes_a_version_form_of_its_own(self):
+        self.assertEqual(copied_version_forms("tools", but="upgrade.py"), [])
+
+    def test_the_guard_reads_each_copied_form(self):
+        # maintainer/devbuild.py's two copies before #22, and other ways to write the form
+        for copy in (r'RELEASE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")',
+                     r'want = re.compile(r"^v%s-dev\.([1-9]\d*)$" % re.escape(version))',
+                     r'ok = re.match("[0-9]+\\.[0-9]+\\.[0-9]+", v)',
+                     r'ok = re.match(r"\d+\.\d+\.\d+", v)',
+                     r'ok = re.match(r"\d{1,3}[.]\d{1,3}[.]\d{1,3}", v)'):
+            self.assertEqual(len(version_forms(copy)), 1, copy)
+        self.assertEqual(version_forms(r'r"""A docstring: (\d+)\.(\d+)\.(\d+)."""' "\n"
+                                       r'version += "-dev.%d" % n' "\n" r'DATE = r"\d{4}-\d{2}-\d{2}"' "\n"), [])
+
+
+# A regex of a version's form: three digit runs (\d or [0-9], with or without a quantifier or a group)
+# joined by a dot (\. or [.]), or a Dev build's -dev.<n>, in a regex's source
+DIGITS = r"(?:\\d|\[0-9\])(?:[+*?]|\{[0-9,]*\})?\)?"
+DOT = r"(?:\\\.|\[\.\])\(?"
+VERSION_FORM = re.compile(DIGITS + DOT + DIGITS + DOT + r"|-dev(?:\\\.|\[\.\])")
+
+
+def copied_version_forms(folder, but=None):
+    """`<path>:<line>: <text> (use ...)` for each version form's regex in the *.py files right in the
+    repo's folder, the file named but aside; none when the folder is missing (a Template's maintainer/)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(TOOL)))
+    here = os.path.join(root, folder)
+    names = sorted(n for n in os.listdir(here) if n.endswith(".py") and n != but) if os.path.isdir(here) else []
+    found = []
+    for name in names:
+        with open(os.path.join(here, name), encoding="utf-8") as f:
+            found += ["%s/%s:%d: %s (use upgrade.SEMVER, upgrade.VERSION, upgrade.key)" % (folder, name, line, text)
+                      for line, text in version_forms(f.read(), name)]
+    return found
+
+
+def version_forms(source, name="<test>"):
+    """[(line, text)] for each string in source, docstrings aside, that holds a version form's regex."""
+    tree = ast.parse(source, name)
+    docs = {id(n.body[0].value) for n in ast.walk(tree)
+            if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+    lines = source.splitlines()
+    return [(n.lineno, lines[n.lineno - 1].strip()) for n in ast.walk(tree)
+            if isinstance(n, ast.Constant) and isinstance(n.value, str) and id(n) not in docs
+            and VERSION_FORM.search(n.value)]
+
+
 class TextReaders(unittest.TestCase):
     """logfiles.html_text and logfiles.local_time, and resume.pdf_text: one reader each, and the
     guards that keep them one (#791: application.py had added a second or third copy of each)."""
@@ -828,7 +887,9 @@ class TableHelpers(unittest.TestCase):
         self.assertEqual(sorted({n for n, _, _ in found}), [1, 2, 3, 4, 5, 6, 7])
 
     def test_no_tool_reads_or_writes_a_table_by_hand(self):
-        paths = sorted(rel for folder in ("tools", "maintainer", "skills/career-log")
+        # maintainer/ is in the Template's source alone: a Template or a Log has none (#33)
+        folders = [f for f in ("tools", "maintainer", "skills/career-log") if os.path.isdir(os.path.join(REPO, f))]
+        paths = sorted(rel for folder in folders
                        for rel in (folder + "/" + name for name in os.listdir(os.path.join(REPO, *folder.split("/"))))
                        if rel.endswith(".py"))
         fails, listed = [], {rel: list(lines) for rel, lines in TABLE_BY_HAND.items()}
@@ -944,6 +1005,116 @@ class KeyedFolder(unittest.TestCase):
             fails += ["%s:%d: a keyed folder made by hand" % (rel, line) for line in found]
         self.assertEqual(fails, [], "\n" + "\n".join(fails) + "\nCall logfiles.make_keyed_folder(parent, key_of): "
                          "it makes the folder of the first key not taken yet.")
+
+
+# ---- One rmtree for a folder git wrote in (#24) ----
+
+def py_sources(*folders):
+    """[(repo-relative path, source)] of each .py file at any depth under the repo's folders; a
+    folder that is not there (a Template's maintainer/) gives none."""
+    found = []
+    for folder in folders:
+        for top, dirs, names in os.walk(os.path.join(REPO, folder)):
+            dirs[:] = sorted(d for d in dirs if d != "__pycache__")
+            for name in sorted(n for n in names if n.endswith(".py")):
+                path = os.path.join(top, name)
+                found.append((os.path.relpath(path, REPO).replace(os.sep, "/"), logfiles.read_text(path)))
+    return found
+
+
+def hand_rmtrees(source):
+    """[(line, source text)] of each rmtree by hand in a Python source, in line order: a function
+    named rmtree, a call that hands rmtree an error handler (onerror=, onexc= or a third argument,
+    shutil.rmtree's or one passed on, as addCleanup(shutil.rmtree, p, onerror=...)), and a
+    `from shutil import rmtree` that would hide one."""
+    def is_rmtree(node):
+        return (isinstance(node, ast.Attribute) and node.attr == "rmtree") or (
+            isinstance(node, ast.Name) and node.id == "rmtree")
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "rmtree":
+            found.append((node.lineno, "def rmtree"))
+        elif isinstance(node, ast.ImportFrom) and node.module == "shutil" and any(a.name == "rmtree" for a in node.names):
+            found.append((node.lineno, ast.unparse(node)))
+        elif isinstance(node, ast.Call):
+            handler = any(k.arg in ("onerror", "onexc") for k in node.keywords)
+            if (is_rmtree(node.func) and (handler or len(node.args) >= 3)) or (
+                    handler and any(is_rmtree(a) for a in node.args)):
+                found.append((node.lineno, ast.unparse(node)))
+    return sorted(found)
+
+
+class OneRmtree(unittest.TestCase):
+    """logfiles.rmtree, the one way a tool or a test removes a folder git wrote in, and the guard that
+    keeps it the one: tools/, skills/ and, in the Template's source, maintainer/ (#24: six copies and
+    six inline handlers had grown apart)."""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.folder = os.path.join(self.tmp, "repo")
+        os.makedirs(os.path.join(self.folder, "objects", "ab"))
+        for rel in ("objects/ab/cdef", "objects/ab/0123", "HEAD"):
+            logfiles.write_text(os.path.join(self.folder, *rel.split("/")), "x")
+
+    def test_a_read_only_file(self):
+        # git writes its objects read-only; Windows will not delete a read-only file
+        for rel in ("objects/ab/cdef", "objects/ab/0123"):
+            os.chmod(os.path.join(self.folder, *rel.split("/")), stat.S_IREAD)
+        logfiles.rmtree(self.folder)
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_file_already_gone(self):
+        # a git process still running there (a detached gc) removes a file between listing and unlink
+        real = os.unlink
+        def gone_first(path, *args, **kwargs):
+            real(path, *args, **kwargs)
+            real(path, *args, **kwargs)   # FileNotFoundError, as if git had removed it
+        with mock.patch.object(os, "unlink", gone_first):
+            logfiles.rmtree(self.folder)
+        self.assertFalse(os.path.exists(self.folder))
+
+    def test_a_folder_already_gone(self):
+        logfiles.rmtree(os.path.join(self.tmp, "none"))
+        logfiles.rmtree(self.folder)
+        logfiles.rmtree(self.folder)
+
+    @unittest.skipUnless(HAS_GIT, "git not on PATH")
+    def test_no_maintenance(self):
+        subprocess.run(["git", "init", "-q", "--bare", self.folder + ".git"], check=True, capture_output=True)
+        logfiles.no_maintenance(self.folder + ".git")
+        self.assertEqual(logfiles.git(self.folder + ".git", "config", "maintenance.auto").strip(), "false")
+        self.assertEqual(logfiles.git(self.folder + ".git", "config", "gc.auto").strip(), "0")
+
+    def test_the_guard_reads_each_copied_form(self):
+        self.assertEqual([line for line, _ in hand_rmtrees(
+            "def rmtree(path):\n"                                                    # 1: the four test copies
+            "    shutil.rmtree(path, onerror=retry)\n"                               # 2
+            "shutil.rmtree(t, onerror=lambda f, p, e: (os.chmod(p, 0o700), f(p)))\n"  # 3: an inline handler
+            "self.addCleanup(shutil.rmtree, root, onerror=lambda f, p, e: f(p))\n"   # 4: one passed on
+            "shutil.rmtree(path, onexc=writable)\n"                                  # 5: harness.py's
+            "shutil.rmtree(path, False, retry)\n"                                    # 6: a third argument
+            "from shutil import rmtree as rm\n"                                      # 7: a hidden one
+            "rmtree(path, onexc=retry)\n"                                            # 8
+            "shutil.rmtree(t, ignore_errors=True)\n"                                 # no handler: no git folder
+            "self.addCleanup(shutil.rmtree, t, True)\n"
+            "logfiles.rmtree(t)\n"
+            "self.addCleanup(logfiles.rmtree, t)\n"
+            "os.walk(top, onerror=print)\n"
+            "# shutil.rmtree(p, onerror=retry) in a comment\n")], [1, 2, 3, 4, 5, 6, 7, 8])
+
+    def test_no_tool_or_test_removes_git_files_by_hand(self):
+        fails = []
+        for rel, source in py_sources("tools", "skills", "maintainer"):
+            found = hand_rmtrees(source)
+            if rel == "tools/logfiles.py":
+                if len(found) != 3:
+                    fails.append("tools/logfiles.py: rmtree is defined there once, with its two calls; found %r" % found)
+                continue
+            fails += ["%s:%d: rmtree by hand: %s" % (rel, line, text) for line, text in found]
+        self.assertEqual(fails, [], "\n" + "\n".join(fails) + "\nCall logfiles.rmtree(path) to remove a folder "
+                         "git wrote in: it removes git's read-only files and takes a file already gone as "
+                         "removed. Turn automatic maintenance off in the scratch repository first, right "
+                         "after git init or clone, with logfiles.no_maintenance(repo).")
 
 
 if __name__ == "__main__":

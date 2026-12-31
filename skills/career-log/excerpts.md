@@ -18,7 +18,7 @@ An excerpt's key is `<agent>-<YYYY-MM-DD>-<slug>`, its file's name. The tool dat
 2. **Choose the turns.** `U<k>` is the k-th turn the user typed; `A<k>` is the assistant's text after it. Keep the user turns the fact cites, whole. Keep an assistant turn only when a kept user turn cannot be understood without it, and then only its paragraphs that give the context (`A<k>:<n>-<m>`; `<tool> turns <transcript> --show <turns>` prints the turns with their paragraph numbers). Done when every kept turn is one a fact cites or one it needs for context.
 3. **Write the excerpt.** `<tool> excerpt <transcript> --keep <turns> --slug <topic> --out <root>/sources`, with a slug naming the topic (`retry-queue-design`). A turn already in the file stays as it is, so choose an assistant turn's paragraphs once. Done when the tool has printed the key and each kept user turn's day, `(user, YYYY-MM-DD)`: a turn of this session is cited with that day, as Provenance says, and another session's by its key alone.
 4. **Read the file.** The tool replaces the secrets it recognises with `[redacted: <kind>]` and prints a count. Read every kept turn for a credential, token or password it missed, and replace each one the same way by hand: that is the only edit an excerpt takes. Done when no kept turn holds a secret.
-5. **Cite it** in the entry, as Provenance says, and commit the excerpt in the same commit as the line that cites it. Done when both are in one commit.
+5. **Cite it** in the entry, as Provenance says, and commit the excerpt in the same commit as the line that cites it. Done when both are in one commit; a [cleanup run](modes/consolidate-cleanup.md) commits its excerpts first.
 
 ## Other agents and lost transcripts
 

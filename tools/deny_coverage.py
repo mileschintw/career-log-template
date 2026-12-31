@@ -2,9 +2,9 @@
 """Check that .export-deny covers every employer and project name the Log records.
 
   python3 -I <root>/tools/deny_coverage.py [--root <root>]
-  python3 -I <root>/tools/deny_coverage.py line [--root <root>] [--to <root>/.export-deny] [--commit] <name>...
-  python3 -I <root>/tools/deny_coverage.py entry [--root <root>] [--to <root>/.export-deny] [--commit] <entry file>...
-  python3 -I <root>/tools/deny_coverage.py clear [--root <root>] <name>
+  python3 -I <root>/tools/deny_coverage.py line [--root <root>] [--to <root>/.export-deny] [--commit] [--session <key>] <name>...
+  python3 -I <root>/tools/deny_coverage.py entry [--root <root>] [--to <root>/.export-deny] [--commit] [--session <key>] <entry file>...
+  python3 -I <root>/tools/deny_coverage.py clear [--root <root>] [--session <key>] <name>
 
 <root> is the Log's root, by default the folder above this script's.
 
@@ -57,7 +57,13 @@ then commits that file alone and pushes it through tools/sync.py commit, whose l
 its own: subject `export-deny: names from <entry file names, comma-separated>` (`entry`) or
 `export-deny: add <names>` (`line`), or `<n> entries` / `<n> names` for more than three. The last
 line is sync.py's: `sync: ok` (exit 0) or a `next: stop:` line (exit 1). With nothing to add it
-prints `OK: ...` and commits nothing.
+prints `OK: ...` and commits nothing, unless HEAD's .export-deny, or origin's, lacks a line these names
+need, since an earlier run stopped before its commit or its push: then it prints
+`not saved yet: ...` and commits and pushes the file.
+--session <key> (with `line --commit`, `entry --commit` or `clear`; anywhere after that word): this
+session's key, from the Trigger check's `session:` line, which goes to sync.py; without it the commit
+stops while any session holds claims. The claim sync.py takes on the file is released right after the
+commit, so another session can add its names at once.
 `clear` moves a name the user cleared for export: it adds the name alone to .export-cleared and
 commits and pushes that file (`export-cleared: <name>`), and only then takes out the .export-deny
 lines that are the name or its deny: line and commits that file (`export-deny: clear <name>`), so
@@ -312,20 +318,63 @@ def listed(items, many):
     return ", ".join(items) if len(items) <= 3 else f"{len(items)} {many}"
 
 
-def commit(root, subject, path):
-    """Commit and push the one file through sync.py, which prints its own lines; its exit code."""
+def commit(root, subject, path, session=None):
+    """Commit and push the one file through sync.py, which prints its own lines; its exit code. sync.py claims the
+    file for the session until its mode ends; every session adds to a guard file, so a claim taken here goes again."""
     import sync
-    return sync.main(["sync.py", "--root", root, "commit", subject, "--", path])
+    if session is None:
+        return sync.main(["sync.py", "--root", root, "commit", subject, "--", path])
+    had = path in (logfiles.read_session(root, session) or {"claims": []})["claims"]
+    rc = sync.main(["sync.py", "--root", root, "commit", "--session", session, subject, "--", path])
+    if not had:
+        try:
+            logfiles.release_claims(root, session, [path])
+        except logfiles.LogError:
+            pass   # another tool holds the lock: the claim goes at the mode's end, as sync.py's own do
+    return rc
 
 
-def entry_command(args, root):
+def saved_lists(root):
+    """The lines of .export-deny in HEAD and, when origin has this branch, there: a run that stopped before its
+    commit or its push left a line one of them lacks."""
+    branch = logfiles.git_run(root, "symbolic-ref", "-q", "--short", "HEAD").stdout.strip()
+    pushed = f"refs/remotes/origin/{branch}"
+    revs = ["HEAD"]
+    if branch and logfiles.git_run(root, "rev-parse", "--verify", "-q", pushed).returncode == 0:
+        revs.append(pushed)
+    out = []
+    for rev in revs:
+        found = []
+        for line in (l.strip() for l in logfiles.git_run(root, "show", f"{rev}:./{DENY}").stdout.splitlines()):
+            try:
+                if line and not line.startswith("#") and compile_pattern(line):
+                    found.append(line)
+            except re.error:
+                pass   # a pattern the user has since repaired covers nothing
+        out.append(found)
+    return out
+
+
+def take_session(args):
+    """(the --session key or None, the other arguments); None when the key is missing, no key or given twice."""
+    if "--session" not in args:
+        return None, args
+    i = args.index("--session")
+    key, rest = args[i + 1:i + 2], args[:i] + args[i + 2:]
+    if not key or not logfiles.SESSION_KEY.match(key[0]) or "--session" in rest:
+        return None
+    return key[0], rest
+
+
+def entry_command(args, root, session=None):
     """`entry [--to <.export-deny>] [--commit] <entry file>...`: the deny: lines the entries' uncovered
     names need."""
     to, commit_too, files = options(args)
     if (not files or any(not f.strip() or f.startswith("-") for f in files)
-            or (commit_too and to and not root_deny(to, root))):
-        print("usage: deny_coverage.py entry [--root <root>] [--to <.export-deny>] [--commit] <entry file>..."
-              "  (options first; --commit writes <root>'s .export-deny only)")
+            or (commit_too and to and not root_deny(to, root)) or (session and not commit_too)):
+        print("usage: deny_coverage.py entry [--root <root>] [--to <.export-deny>] [--commit] [--session <key>]"
+              " <entry file>...  (options first; --commit writes <root>'s .export-deny only; --session goes with"
+              " --commit)")
         return 2
     deny = to or os.path.join(root, DENY)
     # A relative path is read against root, then the current folder, as entries.py does
@@ -347,28 +396,34 @@ def entry_command(args, root):
             if line and line.lower() not in seen:
                 seen.add(line.lower())
                 out.append(line)
+        left = (commit_too and not out
+                and any(uncovered(names.values(), [compile_pattern(l) for l in saved], cleared)
+                        for saved in saved_lists(root)))
         if (to or commit_too) and out:
             append_lines(deny, out)
     except Unreadable as e:
         print(f"FAIL: {e}")
         return 2
-    if not out:
+    if left:
+        print(f"not saved yet: the {DENY} lines that cover these entries' names")
+    elif not out:
         print(f"OK: {DENY} and {CLEARED} cover the {len(names)} names these entries record")
     for line in out:
         print(line)
-    if commit_too and out:
+    if commit_too and (out or left):
         names = [os.path.basename(f) for f in dict.fromkeys(files)]
-        return commit(root, f"export-deny: names from {listed(names, 'entries')}", DENY)
+        return commit(root, f"export-deny: names from {listed(names, 'entries')}", DENY, session)
     return 0
 
 
-def line_command(args, root):
+def line_command(args, root, session=None):
     """`line [--to <.export-deny>] [--commit] <name>...`: each name's deny: line."""
     to, commit_too, names = options(args)
     if (not names or any(not n.strip() or n.startswith("-") or re.search(r"[\x00-\x1f\x7f]", n) for n in names)
-            or (commit_too and to and not root_deny(to, root))):
-        print("usage: deny_coverage.py line [--root <root>] [--to <.export-deny>] [--commit] <name>...  (options"
-              " first; --commit writes <root>'s .export-deny only; a name is not empty, does not start with -,"
+            or (commit_too and to and not root_deny(to, root)) or (session and not commit_too)):
+        print("usage: deny_coverage.py line [--root <root>] [--to <.export-deny>] [--commit] [--session <key>]"
+              " <name>...  (options first; --commit writes <root>'s .export-deny only; --session goes with"
+              " --commit; a name is not empty, does not start with -,"
               " and has no control character)")
         return 2
     deny = to or (os.path.join(root, DENY) if commit_too else None)
@@ -390,17 +445,21 @@ def line_command(args, root):
             return 2
     for line in out:
         print(line)
-    if commit_too and not added:
+    left = (commit_too and not added
+            and any({l.lower() for l in out} - {l.lower() for l in saved} for saved in saved_lists(root)))
+    if left:
+        print(f"not saved yet: the {DENY} lines above, which an earlier run added")
+    if commit_too and not added and not left:
         print(f"OK: {DENY} has every line already; nothing to commit")
     elif commit_too:
-        return commit(root, f"export-deny: add {listed(list(dict.fromkeys(names)), 'names')}", DENY)
+        return commit(root, f"export-deny: add {listed(list(dict.fromkeys(names)), 'names')}", DENY, session)
     return 0
 
 
-def clear_command(args, root):
+def clear_command(args, root, session=None):
     """`clear <name>`: the name moves from .export-deny to .export-cleared, one commit for each file."""
     if len(args) != 1 or not args[0].strip() or args[0].startswith("-") or re.search(r"[\x00-\x1f\x7f]", args[0]):
-        print("usage: deny_coverage.py clear [--root <root>] <name>  (one name: not empty, does not start"
+        print("usage: deny_coverage.py clear [--root <root>] [--session <key>] <name>  (one name: not empty, does not start"
               " with -, and has no control character)")
         return 2
     name = args[0].strip()
@@ -419,8 +478,8 @@ def clear_command(args, root):
                     print(f"OK: {name} is in {CLEARED} and has no {DENY} line; nothing to commit")
                     return 0
                 # cleared before, and its line already out: a commit or push that stopped then
-                rc = commit(root, f"export-cleared: {name}", CLEARED)
-                return rc if rc != 0 else commit(root, f"export-deny: clear {name}", DENY)
+                rc = commit(root, f"export-cleared: {name}", CLEARED, session)
+                return rc if rc != 0 else commit(root, f"export-deny: clear {name}", DENY, session)
             matching = [p for p, c in zip(lines(deny), patterns) if c.search(name)]
             if not matching and name.lower() in {n.lower() for n, _ in recorded(root)}:
                 # no line denies it: a spelling the clearing of another name left uncovered (`Yahoo!`)
@@ -428,7 +487,7 @@ def clear_command(args, root):
                     append_lines(cleared, [name])
                 else:
                     logfiles.write_text(cleared, name + "\n")
-                return commit(root, f"export-cleared: {name}", CLEARED)
+                return commit(root, f"export-cleared: {name}", CLEARED, session)
             print(f"FAIL: no {DENY} line is {name!r} or its deny: line {deny_line(name)!r}"
                   + (f"; the lines that match it: {', '.join(matching)}" if matching else ", and the Log records"
                      " no such name") + ". Nothing was changed.")
@@ -453,7 +512,7 @@ def clear_command(args, root):
         print(f"FAIL: {e}")
         return 2
     # .export-cleared first, so that every commit pushed covers the name
-    rc = commit(root, f"export-cleared: {name}", CLEARED)
+    rc = commit(root, f"export-cleared: {name}", CLEARED, session)
     if rc != 0:
         return rc
     body = "".join(keep)
@@ -466,7 +525,7 @@ def clear_command(args, root):
     still = [p for p, c in zip(lines(deny), deny_patterns(deny)) if c.search(name)]
     if still:
         print(f"note: {DENY} still has {', '.join(still)}, which the export's scan matches against {name!r} too")
-    return commit(root, f"export-deny: clear {name}", DENY)
+    return commit(root, f"export-deny: clear {name}", DENY, session)
 
 
 def pending(root):
@@ -490,10 +549,17 @@ def main(argv):
     argv = ["deny_coverage.py"] + argv
     commands = {"line": line_command, "entry": entry_command, "clear": clear_command}
     if len(argv) > 1 and argv[1] in commands:
-        return commands[argv[1]](argv[2:], root)
+        taken = take_session(argv[2:])
+        if taken is None:
+            print(f"usage: deny_coverage.py {argv[1]} ... --session <key>: one key, the one this session's first"
+                  " Trigger check printed on its `session:` line")
+            return 2
+        session, args = taken
+        return commands[argv[1]](args, root, session)
     if len(argv) > 1:
-        print("usage: deny_coverage.py [--root <root>] | line [--to <.export-deny>] [--commit] <name>... |"
-              " entry [--to <.export-deny>] [--commit] <entry file>... | clear <name>  (each takes --root"
+        print("usage: deny_coverage.py [--root <root>] | line [--to <.export-deny>] [--commit] [--session <key>] <name>... |"
+              " entry [--to <.export-deny>] [--commit] [--session <key>] <entry file>... |"
+              " clear [--session <key>] <name>  (each takes --root"
               " <root>; the Log's root is given with --root, not on its own)")
         return 2
     deny = os.path.join(root, DENY)

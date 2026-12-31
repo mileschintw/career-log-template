@@ -792,6 +792,160 @@ class Commits(unittest.TestCase):
             self.assertEqual(rc, 2, args)
             self.assertTrue(out.startswith("usage: "), out)
 
+    A, B = "2031-04-02-090000", "2031-04-02-091500"   # session keys
+
+    def session(self, key, *claims):
+        """A session of this Log that holds these claims, as its Trigger check and `sync.py claim` leave it."""
+        deny_coverage.logfiles.write_session(self.root, key, {"start": None, "baseline": {}, "claims": list(claims)})
+
+    def claims(self, key):
+        return deny_coverage.logfiles.read_session(self.root, key)["claims"]
+
+    def test_entry_commit_with_a_session(self):
+        """#60: the calling session holds a claim on the entry it creates, so sync.py wants its key."""
+        self.write("entries/2026-02-kite.md", "---\norg: Kestrelby, Marrowgate\n---\n")
+        self.session(self.A, "entries/2026-02-kite.md", "README.md")
+        self.session(self.B, "entries/2026-02-kite.md")
+        entry = "entries/2026-02-kite.md"
+        rc, out = self.tool("entry", "--commit", entry)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("session: none given", out)
+        self.assertTrue(self.read(".export-deny").endswith("Kestrelby\nMarrowgate\n"))
+        # The `next:` line's own fix: the same command again, with the key, commits what the first left.
+        rc, out = self.tool("entry", "--commit", "--session", self.A, entry)
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "sync: ok"), out)
+        self.assertEqual(out.splitlines()[0],
+                         "not saved yet: the .export-deny lines that cover these entries' names")
+        self.assertEqual(self.log(1), [("export-deny: names from 2026-02-kite.md", [".export-deny"])])
+        self.assertTrue(self.pushed())
+        # The claim it took is gone, the others stay: another session adds its names at once.
+        self.assertEqual(self.claims(self.A), ["README.md", "entries/2026-02-kite.md"])
+        rc, out = self.tool("line", "--commit", "Tallowmere", "--session", self.B)   # at the end is fine too
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "sync: ok"), out)
+        self.assertEqual(self.claims(self.B), ["entries/2026-02-kite.md"])
+        rc, out = self.tool("entry", "--commit", "--session", self.A, entry)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("OK: "), out)
+        self.assertNotIn("sync:", out)
+
+    def test_a_claim_held_before_the_commit_stays(self):
+        self.session(self.A, ".export-deny")
+        self.session(self.B)
+        self.assertEqual(self.tool("line", "--commit", "--session", self.A, "Tallowmere")[0], 0)
+        self.assertEqual(self.claims(self.A), [".export-deny"])
+        rc, out = self.tool("line", "--commit", "--session", self.B, "Marrowgate")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("held: .export-deny (session %s)" % self.A, out)
+        self.assertEqual((self.claims(self.A), self.claims(self.B)), ([".export-deny"], []))
+
+    def test_line_commit_again_after_a_stop(self):
+        self.session(self.A, "README.md")
+        self.assertEqual(self.tool("line", "--commit", "Tallowmere")[0], 1)
+        self.assertEqual(self.tool("line", "--commit", "--session", "2031-04-02-999999", "Tallowmere")[0], 1)
+        rc, out = self.tool("line", "--commit", "--session", self.A, "Tallowmere")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out.splitlines()[:2],
+                         ["Tallowmere", "not saved yet: the .export-deny lines above, which an earlier run added"])
+        self.assertEqual(self.log(1), [("export-deny: add Tallowmere", [".export-deny"])])
+
+    def test_clear_with_a_session(self):
+        self.session(self.A, "README.md")
+        self.assertEqual(self.tool("clear", "Widget")[0], 1)
+        self.assertEqual(self.read(".export-deny"), "# names\nSomeone\nWidget\n")
+        rc, out = self.tool("clear", "--session", self.A, "Widget")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "sync: ok"), out)
+        self.assertEqual([s for s, _ in self.log(2)], ["export-deny: clear Widget", "export-cleared: Widget"])
+        self.assertEqual(self.read(".export-cleared"), "Widget\n")
+        self.assertEqual(self.claims(self.A), ["README.md"])
+
+    def test_session_needs_a_key_and_a_commit(self):
+        for args in (["line", "--commit", "Tallowmere", "--session"],
+                     ["line", "--commit", "--session", "", "Tallowmere"],
+                     ["line", "--commit", "--session", "--to", "Tallowmere"],
+                     ["line", "--commit", "--session", "abc", "Tallowmere"], ["clear", "--session", "abc", "Widget"],
+                     ["line", "--session", self.A, "--commit", "--session", self.A, "Tallowmere"],
+                     ["line", "--session", self.A, "Tallowmere"],
+                     ["entry", "--session", self.A, "entries/2026-02-kite.md"],
+                     ["clear", "--session", self.A]):
+            rc, out = self.tool(*args)
+            self.assertEqual((rc, out[:7]), (2, "usage: "), args)
+        self.assertEqual(self.read(".export-deny"), "# names\nSomeone\nWidget\n")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".export-cleared")))
+
+    def test_commit_again_after_a_refused_push(self):
+        entry = "entries/2026-02-kite.md"
+        self.git(self.root, "remote", "set-url", "--push", "origin", os.path.join(self.tmp, "gone.git"))
+        self.assertEqual(self.tool("entry", "--commit", entry)[0], 1)
+        self.assertEqual(self.tool("line", "--commit", "Tallowmere")[0], 1)
+        self.git(self.root, "remote", "set-url", "--push", "origin", self.origin)
+        self.assertFalse(self.pushed())
+        rc, out = self.tool("entry", "--commit", entry)
+        self.assertEqual((rc, out.splitlines()[0][:14], out.splitlines()[-1]), (0, "not saved yet:", "sync: ok"), out)
+        self.assertTrue(self.pushed())
+        rc, out = self.tool("line", "--commit", "Tallowmere")
+        self.assertEqual((rc, out.splitlines()[1][:4]), (0, "OK: "), out)
+
+    def test_commit_again_after_another_clone_pushed_the_name(self):
+        self.session(self.A, "README.md")
+        self.assertEqual(self.tool("line", "--commit", "Tallowmere")[0], 1)   # no key: stopped before the commit
+        other = self.clone("other")
+        self.assertEqual(self.tool("line", "--commit", "Tallowmere", root=other)[0], 0)
+        self.git(self.root, "fetch", "-q")
+        rc, out = self.tool("line", "--commit", "--session", self.A, "Tallowmere")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "sync: ok"), out)
+        self.assertTrue(self.pushed())
+        self.assertEqual(self.git(self.root, "status", "--short", "--", ".export-deny"), "")
+        self.assertEqual(self.read(".export-deny").count("Tallowmere"), 1)
+
+    def test_commit_again_with_no_upstream(self):
+        self.git(self.root, "remote", "set-url", "--push", "origin", os.path.join(self.tmp, "gone.git"))
+        self.assertEqual(self.tool("line", "--commit", "Tallowmere")[0], 1)
+        self.git(self.root, "remote", "set-url", "--push", "origin", self.origin)
+        self.git(self.root, "branch", "--unset-upstream")
+        rc, out = self.tool("line", "--commit", "Tallowmere")
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "sync: ok"), out)
+        self.assertTrue(self.pushed())
+
+    def test_the_users_own_edit_waits(self):
+        """Nothing to add for a name origin's list covers: the user's edit of other lines stays theirs to commit."""
+        self.write(".export-deny", "# names\nSomeone\nWidget\nhalf-typed\n")
+        self.write("entries/2026-02-kite.md", "---\norg: Widget\n---\n")
+        before = self.git(self.root, "rev-parse", "HEAD")
+        rc, out = self.tool("entry", "--commit", "entries/2026-02-kite.md")
+        self.assertEqual((rc, out[:4]), (0, "OK: "), out)
+        rc, out = self.tool("line", "--commit", "Widget")
+        self.assertEqual((rc, out.splitlines()[-1][:4]), (0, "OK: "), out)
+        self.assertEqual(self.git(self.root, "rev-parse", "HEAD"), before)
+
+    def test_a_pattern_repaired_since_the_last_push(self):
+        self.write(".export-deny", "Some(one\nWidget\n")
+        self.git(self.root, "commit", "-q", "-am", "typo")
+        self.git(self.root, "push", "-q", "origin", "master")
+        self.write(".export-deny", "Someone\nWidget\n")
+        self.write("entries/2026-02-kite.md", "---\norg: Widget\n---\n")
+        rc, out = self.tool("entry", "--commit", "entries/2026-02-kite.md")
+        self.assertEqual((rc, out[:4]), (0, "OK: "), out)
+
+    def test_a_lock_held_at_the_release_is_no_traceback(self):
+        self.session(self.A)
+        out = io.StringIO()
+        logs = deny_coverage.logfiles
+        release, env = logs.release_claims, dict(os.environ)
+
+        def held(*_):
+            raise logs.LogError("held")
+        try:
+            logs.release_claims = held
+            os.environ.update(self.env)
+            with redirect_stdout(out):
+                rc = deny_coverage.main(["deny_coverage.py", "--root", self.root, "line", "--commit", "--session",
+                                         self.A, "Tallowmere"])
+        finally:
+            logs.release_claims = release
+            os.environ.clear()
+            os.environ.update(env)
+        self.assertEqual((rc, out.getvalue().splitlines()[-1]), (0, "sync: ok"))
+
     def test_line_commit(self):
         rc, out = self.tool("line", "--commit", "Kestrelby", "Q&R Partners")
         self.assertEqual(rc, 0, out)

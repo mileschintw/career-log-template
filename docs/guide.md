@@ -19,7 +19,7 @@ career-log keeps a career log (a "brag document") in git and lets the user's AI 
 - **Hand over what you have.** Old resumes and CVs, bios, reports, LinkedIn exports, AI chat histories (ChatGPT, Claude.ai, Gemini, Perplexity) and logged-in websites are merged into one entry per experience.
 - **No commands to learn.** The user says what they want in their own words, in any language; SKILL.md picks the mode.
 - **Log from any project.** "log this to my career log" adds a dated line to an entry and commits it, without leaving the work at hand.
-- **Rules you can override.** The writing rules in [writing.md](../skills/career-log/writing.md) are defaults; the user's own preferences in `direction.md` win, and the skill records the preferences they state as they go.
+- **Rules you can override.** The writing rules in [writing.md](../skills/career-log/writing.md) are defaults; the user's own preferences in `direction.md` win, and the skill records the preferences they state as they go. Their rules for how entries are written and how the agent works stand there too, under `## Rules for the agent`, and win over the skill's in every mode. An upgrade leaves them as they are, and asks about each one a new release's rule differs from.
 
 Example data in `skills/career-log/examples/` only shows the format: it is never the user's experience.
 
@@ -73,7 +73,7 @@ Each mode, a request that starts it (any wording works), and when it fits. From 
 |---|---|---|
 | **guide** | "introduce this repo and set me up", "what can it do?", "what next?" | The user asks what this repo is or can do, where to start, or what to do next |
 | **log** | "log this to my career log" | Something worth remembering just happened |
-| **consolidate** | "consolidate the <project> entry" | An experience has finished, or an entry is full of gaps |
+| **consolidate** | "consolidate the <project> entry", "clean up my entries" | An experience has finished, an entry is full of gaps, or entries have grown too long |
 | **interview** | "prep me for the <company> interview", "give me a mock interview" | An interview is scheduled, or the user wants a mock interview |
 | **stories** | "prepare this BQ", "behavioural questions", a pasted list of BQs, "keep this story" | The user wants to prepare a behavioural question, no interview needed, or says a story is good and should be kept |
 | **fit** | "should I apply to <URL>?", "how well do I fit <URL>?", "what should I learn for these postings?", "what should I learn to work at <kind of company>?", "does <company> sponsor H-1B?" | The user asks how well they fit a posting, whether to apply, or what they are missing for it, what to learn for the postings they target or for a kind of employer with no saved postings, or whether an employer sponsors a US visa. Not for "apply to <URL>", which is `write` |

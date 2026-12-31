@@ -21,9 +21,11 @@ direction.md or the item's section is missing.
 init: writes config.toml from tools/config.default.toml, every field at its default; refuses when
 config.toml exists.
 set: checks the field's name and value, prints `before:` and `after:` lines, and writes the new
-value in place, keeping the file's comments; --dry-run prints and writes nothing. A value equal to
-the current one, a `(default)` one too, prints `unchanged` and writes nothing. It refuses a value
-that would put fit_budget above screen_budget (ORDERED), naming the other field to change first.
+value in place, keeping the file's comments; a field the file leaves out goes where
+tools/config.default.toml has it, under that file's comment lines for it. --dry-run prints and
+writes nothing. A value equal to the current one, a `(default)` one too, prints `unchanged` and
+writes nothing. It refuses a value that would put fit_budget above screen_budget (ORDERED), naming
+the other field to change first.
   front_page trimmed: when README.md above `## Entries` is still the Template's page, it also
   replaces that part with the personal index (TRIMMED) and deletes README.zh-TW.md, saying so on a
   `front page:` line; refused when the page is neither the Template's nor that index (the user's
@@ -160,6 +162,9 @@ VISAS = {"h-1b": ("H-1B", "lca"), "h1b": ("H-1B", "lca"),
          "perm": ("green card (PERM)", "perm"), "opt": ("OPT", None), "stem opt": ("OPT", None),
          "cpt": ("CPT", None)}
 DIRECTION_FILE = "direction.md"
+# The section of the user's own rules for how entries are written and how the agent works. No Direction
+# item: setup never asks for it. tools/check.py prints its lines in every mode
+OWN_RULES = "Rules for the agent"
 ITEM = re.compile(r"^(?:\d+[.)]|[-*])[ \t]+(.*)$")   # a top-level list line
 NUMBER = re.compile(r"^\d+[.)][ \t]")
 LABEL = re.compile(r"^(?:\*\*([^*\n]+?)\*\*|([^*:\n]+):)")   # a line's `**Label:**`, or a plain `Label:`
@@ -303,11 +308,13 @@ def set_field(root, field, value, dry_run=False):
         return out + ([NOTICES[field, value]] if (field, value) in NOTICES else []) + ["dry run: nothing written"]
     with open(path(root), encoding="utf-8-sig") as f:
         text = f.read()
-    pattern = re.compile(r"^[ \t]*%s[ \t]*=.*$" % re.escape(field), re.M)
-    if pattern.search(text):
-        text = pattern.sub(lambda m: line, text, count=1)
+    rows = text.split("\n")
+    k = next((k for k, row in enumerate(rows) if field_name(row) == field), None)
+    if k is None:
+        text = placed(text, field, line)
     else:
-        text = text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+        rows[k] = line
+        text = "\n".join(rows)
     if parse(text, path(root)).get(field) != value:   # nothing is written that does not parse to the new value
         raise ConfigError("%s: could not place `%s` in it; edit the file by hand" % (path(root), line))
     if trim:
@@ -319,6 +326,69 @@ def set_field(root, field, value, dry_run=False):
     with open(path(root), "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return out + ["written"]
+
+
+def field_name(line):
+    """The Config field a line of config.toml sets, or None."""
+    m = re.match(r"[ \t]*(\w+)[ \t]*=", line)
+    return m[1] if m and m[1] in FIELDS else None
+
+
+def default_paragraphs():
+    """{field: (paragraph, comment lines)} in tools/config.default.toml's order: the number of the
+    paragraph (lines between blank lines) that holds the field there, and that paragraph's comment
+    lines, which every field in it shares."""
+    out, n, comment = {}, 0, []
+    for row in logfiles.read_text(DEFAULTS_FILE).split("\n"):
+        if not row.strip():
+            n, comment = n + 1, []
+        elif field_name(row):
+            out[field_name(row)] = (n, comment)
+        else:
+            comment = comment + [row]
+    return out
+
+
+def placed(text, field, line):
+    """config.toml's text, which leaves field out, with `line` where tools/config.default.toml has
+    field. A field that shares a paragraph there with one in text goes right under the one before
+    it (above the one after it when only that one is in text). Any other goes in as its own
+    paragraph, under its paragraph's comment lines there: after the last field in text that comes
+    before it there; else above the topmost field in text, and the comment lines right above that
+    one; else at the end."""
+    paragraphs = default_paragraphs()
+    order = list(paragraphs)
+    rows = text.split("\n")
+    if rows[-1] == "":
+        rows.pop()
+    at = {}   # field: its row in text
+    for k, row in enumerate(rows):
+        if name := field_name(row):
+            at.setdefault(name, k)
+    i = order.index(field)
+    before = [f for f in order[:i] if f in at]
+    after = [f for f in order[i + 1:] if f in at]
+    para, comment = paragraphs[field]
+    if before and paragraphs[before[-1]][0] == para:
+        k, new = at[before[-1]] + 1, [line]
+    elif after and paragraphs[after[0]][0] == para:
+        k, new = at[after[0]], [line]
+    else:
+        if before:
+            k = at[before[-1]] + 1
+        elif after:
+            k = min(at[f] for f in after)
+            while k and rows[k - 1].lstrip().startswith("#"):
+                k -= 1
+        else:
+            k = len(rows)
+        new = comment + [line]
+        if k and rows[k - 1].strip():
+            new = [""] + new
+        if k < len(rows) and rows[k].strip():
+            new = new + [""]
+    rows[k:k] = new
+    return "\n".join(rows) + "\n"
 
 
 # ---- The front page ----
@@ -463,6 +533,27 @@ def shown(lines, found):
     """The item's lines as show prints them: each list line's text after its list mark, then its
     indented lines as they stand."""
     return [x for (first, end), t in found for x in [t] + [l.rstrip() for l in lines[first + 1:end]]]
+
+
+def own_rules(root):
+    """Every line of direction.md's OWN_RULES section that is no blank line, comment or heading, a
+    top-level line without its list mark; [] when direction.md or the section is missing (a Log gets
+    the section with its first rule). People edit it by hand, and a rule left out would be broken
+    without a word: so a plain paragraph, a wrapped line (`#12 too`) and a second section of the name all count."""
+    try:
+        text = direction_text(root)
+    except ConfigError:
+        return []
+    lines = logfiles.blank_comments(text).splitlines()
+    outside = {i for i, _ in logfiles.outside_code(lines)}   # a `# ` line in a code block is no heading
+    out, inside = [], False
+    for i, line in enumerate(lines):
+        heading = re.match(r"(#{1,6})[ \t]", line) if i in outside else None
+        if heading and len(heading.group(1)) <= 2:
+            inside = line.lstrip("#").strip().lower() == OWN_RULES.lower()
+        elif inside and line.strip() and not heading:
+            out.append(re.sub(r"^(?:\d+[.)]|[-*+])[ \t]+", "", line.rstrip()))
+    return out
 
 
 def direction_lines(root):

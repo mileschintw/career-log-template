@@ -215,6 +215,109 @@ class SkillLint(unittest.TestCase):
             (4, "modes/fit.md step 9: no such step"),
         ])
 
+    # The two repos' addresses against tools/upgrade.py's URL and DEV_URL (#23)
+    UPGRADE_PY = ('URL = "https://github.com/acme/career-log-template.git"\n'
+                  'DEV_URL = "https://github.com/acme/career-log-engine.git"\n')
+
+    MIRROR = {"docs/mirror.md": "https://gitdiagram.com/acme/career-log-template\n"}
+
+    def address_problems(self, files, upgrade_py=UPGRADE_PY, mirror=MIRROR):
+        """The address problems in TREE plus files, tools/upgrade.py and a page that uses MIRRORS."""
+        extra = dict(mirror, **files)
+        if upgrade_py is not None:
+            extra["tools/upgrade.py"] = upgrade_py
+        return [(n, msg) for n, msg in self.lint("", extra)
+                if msg.startswith(("address ", "MIRRORS ")) or "addresses" in msg]
+
+    def test_addresses_that_match_the_constants_pass(self):
+        self.assertEqual(self.address_problems({
+            "tools/template/README.md": "[Template](https://github.com/acme/career-log-template), "
+                                        "[issues](https://github.com/ACME/career-log-engine/issues/new), "
+                                        "[diagram](https://gitdiagram.com/acme/career-log-template/video)\n",
+            "skills/career-log/modes/upgrade.md": "git fetch https://github.com/acme/career-log-engine.git\n"
+                                                 "git@github.com:acme/career-log-template.git\n",
+            "SETUP.md": "Clone https://github.com/acme/Career-Log-Template.git\n",
+            "docs/publishing.md": "gh release create --repo acme/career-log-template\n"
+                                  "github.com/<owner>/career-log-engine, <owner>/career-log-template\n"
+                                  "the staging copy acme/career-log-template-staging, ~/src/career-log-engine\n",
+        }), [])
+
+    def test_a_planted_wrong_owner_fails(self):
+        self.assertEqual(self.address_problems({
+            "tools/template/README.md": "line one\n[Template](https://github.com/someone/career-log-template)\n",
+            "skills/career-log/modes/import.md": "gh issue create --repo someone/career-log-engine\n",
+            "maintainer/coord.py": 'URL = "https://gitdiagram.com/someone/career-log-template"\n',
+        }), [
+            (1, "address gitdiagram.com/someone/career-log-template: owner someone, not acme as upgrade.URL says"),
+            (1, "address someone/career-log-engine: owner someone, not acme as upgrade.DEV_URL says"),
+            (2, "address github.com/someone/career-log-template: owner someone, not acme as upgrade.URL says"),
+        ])
+
+    def test_a_planted_wrong_host_fails(self):
+        problems = self.address_problems({
+            ".github/ISSUE_TEMPLATE/config.yml": "url: https://gitlab.com/acme/career-log-engine/issues/new\n"})
+        self.assertEqual([n for n, _ in problems], [1])
+        self.assertIn("address gitlab.com/acme/career-log-engine: host gitlab.com, not github.com as upgrade.DEV_URL says",
+                      problems[0][1])
+
+    def test_a_wrong_owner_in_a_root_file_or_any_case_fails(self):
+        self.assertEqual(self.address_problems({
+            "tools/export-template.sh": 'ALLOW="skills tools SETUP.md"\n',   # SETUP.md is checked as the export's
+            "SETUP.md": "x\ny\ngit clone https://github.com/someone/Career-Log-Engine.git\n",
+            "LICENSE": "See github.com/someone/career-log-template.\n",
+        }), [
+            (1, "address github.com/someone/career-log-template: owner someone, not acme as upgrade.URL says"),
+            (3, "address github.com/someone/Career-Log-Engine: owner someone, not acme as upgrade.DEV_URL says"),
+        ])
+
+    def test_the_fixture_folders_are_skipped_and_no_other_tests_folder(self):
+        self.assertEqual(self.address_problems({
+            "tools/tests/fixtures/x.md": "https://github.com/someone/career-log-template\n",
+            "maintainer/tests/test_x.py": "'github.com/someone/career-log-engine'\n",
+            "skills/career-log/tests/a.md": "github.com/someone/career-log-engine\n",
+        }), [(1, "address github.com/someone/career-log-engine: owner someone, not acme as upgrade.DEV_URL says")])
+
+    def test_an_export_with_no_allow_line_fails(self):
+        self.assertEqual(self.address_problems({"tools/export-template.sh": "ALLOW=skills\n"}),
+                         [(0, "no ALLOW=\"...\" line: the repos' addresses in the export's paths go unchecked")])
+
+    def test_a_mirror_no_address_uses_fails(self):
+        self.assertEqual(self.address_problems({}, mirror={}),
+                         [(0, "MIRRORS lists gitdiagram.com, which no address uses: take it out")])
+
+    def test_constants_that_name_no_address_fail(self):
+        self.assertEqual(self.address_problems({}, upgrade_py='URL = "https://github.com/acme/career-log-template"\n'),
+                         [(0, "no DEV_URL literal naming career-log-engine to check the repos' addresses against")])
+
+    # A path the export leaves out (tools/checks_for.py's SOURCE_ENGINE) is missing in a Template (#33)
+    SOURCE_ONLY = ("See [publishing](../../../docs/publishing.md) and `docs/maintaining.md › Log format changes`.\n"
+                   "Run maintainer/harness.md step 2.\n")
+    SOURCE_TOOL = {"tools/x.py": 'print("do: see docs/maintaining.md › Log format changes")\n'}
+
+    def test_source_only_path_missing_in_a_template_passes(self):
+        """A root without maintainer/ is a Template or a Log: the source-only paths it names are not
+        there, and the lint checks them in the source instead."""
+        self.assertEqual(self.lint(self.SOURCE_ONLY, self.SOURCE_TOOL), [])
+
+    def test_source_only_path_missing_in_the_source_fails(self):
+        problems = self.lint(self.SOURCE_ONLY, dict(self.SOURCE_TOOL, **{"maintainer/coord.py": ""}))
+        self.assertEqual(sorted(problems), [
+            (1, "docs/maintaining.md: no such file"),
+            (4, "docs/maintaining.md: no such file"),
+            (4, "link ../../../docs/publishing.md: no such file"),
+            (5, "maintainer/harness.md: no such file"),
+        ])
+
+    def test_exported_path_missing_in_a_template_fails(self):
+        """An exported path, and a source-only one the skeleton ships (LICENSE, .github/ISSUE_TEMPLATE/)."""
+        skeleton = {"tools/template/.github/ISSUE_TEMPLATE/bug.yml": "", "tools/template/LICENSE": ""}
+        self.assertEqual(sorted(self.lint("See `docs/guide.md › Start` and [adr](../../../docs/adr/0001-x.md).\n"
+                                          "[form](../../../.github/ISSUE_TEMPLATE/bugs.yml) [l](../../../LICENSE)\n",
+                                          skeleton)),
+                         [(4, "docs/guide.md: no such file"), (4, "link ../../../docs/adr/0001-x.md: no such file"),
+                          (5, "link ../../../.github/ISSUE_TEMPLATE/bugs.yml: no such file"),
+                          (5, "link ../../../LICENSE: no such file")])
+
     def test_repo_skill_passes(self):
         """The skill in this repo passes the lint as committed."""
         p = subprocess.run([sys.executable, "-I", TOOL], capture_output=True, text=True, encoding="utf-8")

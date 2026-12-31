@@ -48,6 +48,8 @@ To upgrade this Log to a newer Template, ask your agent to "upgrade to the lates
 
 Between releases, the Engine repo publishes **Dev builds**: tags `v<next version>-dev.<n>` on its [`builds`](https://github.com/mileschintw/career-log-engine/tree/builds) branch. None is promised stable.
 
+**Your own rules stay yours.** Your rules for how entries are written and how the agent works stand in [direction.md](direction.md), which an upgrade never replaces, and they win over the skill's. When a release changes how the agent writes or works, the agent compares the change with your rules, wherever they stand (a file you edited, its own memory), and asks about each one that differs: keep yours, take the release's, or a mix.
+
 What happens to Engine files you changed:
 
 - **A file you edited** is replaced by the release's. Then the agent offers, file by file, to merge your edits back in, and shows you each merged change where it now sits. Your version also stays in git history.

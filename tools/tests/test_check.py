@@ -1815,6 +1815,26 @@ class ModeStateTest(unittest.TestCase):
         line = [l for l in self.state("fit")[0] if l.startswith("direction target roles: ")]
         self.assertTrue(line[0].startswith("direction target roles: unreadable ("), line)
 
+    def test_own_rules_in_every_mode(self):
+        with open(os.path.join(self.root, "direction.md"), encoding="utf-8") as f:
+            text = f.read()
+        heading = "## %s\n" % check.tools_module("config").OWN_RULES
+        self.assertIn(heading, text)   # the Template's skeleton has the section the check reads
+        rules = lambda mode: [l for l in self.state(mode)[0] if l.startswith("own rule: ")]
+        self.assertEqual(rules("log"), [])   # its comment, with an example rule, is no rule
+        self.write("direction.md", text.rstrip("\n") + "\n- Every pull request keeps its own item. (user, 2031-06-01)\n"
+                                                        "  The small ones too.\n* GAP lines go first,\nbut never in a table.\n#12 is one.\n\nA plain line.\n```\n# code\n```\n"
+                                                        "\n### More\n\n## Rules for the Agent\n\n+ A second section.\n\n## Else\n\n- no rule\n")
+        want = ["own rule: " + l for l in ("Every pull request keeps its own item. (user, 2031-06-01)", "  The small ones too.",
+                                           "GAP lines go first,", "but never in a table.", "#12 is one.", "A plain line.",
+                                           "```", "# code", "```", "A second section.")]
+        for mode in ("log", "consolidate", "write", "setup"):
+            self.assertEqual(rules(mode), want, mode)
+        self.write("direction.md", text.split(heading)[0])   # an older Log has no such section
+        self.assertEqual(rules("log"), [])
+        os.remove(os.path.join(self.root, "direction.md"))
+        self.assertEqual(rules("log"), [])
+
     def test_setup_front_page(self):
         shutil.copy(os.path.join(HERE, "..", "template", "README.md"), os.path.join(self.root, "README.md"))
         self.assertIn("front page: template", self.state("setup")[0])
@@ -2219,14 +2239,17 @@ class SessionTest(unittest.TestCase):
         self.write("entries/2031-01-widget.md", "---\ntitle: Widget\nperiod: 2031-01\nstatus: consolidated\n---\n\n"
                                                 "# Widget\n\nMore.\n")
         self.git("commit", "-qam", "log(widget): result")
-        added = []
+        added, now = [], int(time.time())
 
-        def add():
+        def add(days=0, subject="log(part%d): start"):
+            """One more entry, committed <days> after the save under <subject> (%d: its number)."""
             n = len(added) + 2
             self.write("entries/2032-0%d-part%d.md" % (n, n),
                        "---\ntitle: Part %d\nperiod: 2032-0%d\nstatus: consolidated\n---\n\n# Part %d\n" % (n, n, n))
             self.git("add", "-A")
-            self.git("commit", "-qm", "log(part%d): start" % n)
+            when = "%d +0000" % (now + days * 86400)
+            self.git("commit", "-qm", subject.replace("%d", str(n)),
+                     env={"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
             added.append(n)
         return add
 
@@ -2301,6 +2324,65 @@ class SessionTest(unittest.TestCase):
         lines = self.stale_lines("consolidate", "--since", start)
         self.assertEqual(len(lines), 1, lines)
         self.assertIn("Widget (entries/2031-01-widget.md, changed)", lines[0])
+
+    # ---- and again while it stays there, once a week (#28) ----
+
+    def empty_commit(self, subject, days=0):
+        """A commit that changes no file, <days> after now: a run that adds no entry."""
+        when = "%d +0000" % (int(time.time()) + days * 86400)
+        self.git("commit", "-q", "--allow-empty", "-m", subject, env={"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
+
+    def test_stale_version_shows_again_on_the_first_run_of_a_later_week(self):
+        add = self.stale_log()
+        add()
+        add()   # an earlier run: 2 -> 3, its line shown then
+        start = "%s@0" % self.head()
+        add(days=8)   # this run, the next week: 3 -> 4
+        lines = self.stale_lines("consolidate", "--since", start)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("Target version `backend` has 4 entries behind its last save", lines[0])
+        self.assertEqual(len(self.stale_lines("log")), 1)
+
+    def test_stale_version_shown_once_a_week(self):
+        add = self.stale_log()
+        add()
+        add()   # 2 -> 3: shown
+        add(days=1)   # 3 -> 4, the same week: not again
+        self.assertEqual(self.stale_lines("log"), [])
+        start = "%s@0" % self.head()
+        add(days=6)   # still the save's first week
+        self.assertEqual(self.stale_lines("consolidate", "--since", start), [])
+        add(days=8)   # the second week's first run
+        self.assertEqual(len(self.stale_lines("log")), 1)
+        add(days=13)   # the second week's next run
+        self.assertEqual(self.stale_lines("log"), [])
+        start = "%s@0" % self.head()
+        self.empty_commit("consolidate(widget): sections", days=15)   # the third week's first run, no new entry
+        self.assertEqual(len(self.stale_lines("consolidate", "--since", start)), 1)
+
+    def test_stale_version_crossed_in_another_mode_shows_at_the_next_run(self):
+        add = self.stale_log()
+        add()
+        add(subject="stories(part%d): a story")   # 2 -> 3 in stories, whose Next up has no stale line
+        add(subject="interview(acme): debrief")   # 3 -> 4
+        start = "%s@0" % self.head()
+        self.empty_commit("consolidate(widget): sections")
+        lines = self.stale_lines("consolidate", "--since", start)   # no run has shown it since it reached 3
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("has 4 entries behind its last save", lines[0])
+        add()   # a log run right after: the consolidate run showed it this week
+        self.assertEqual(self.stale_lines("log"), [])
+
+    def test_stale_line_names_three_entries_and_counts_the_rest(self):
+        add = self.stale_log()
+        for _ in range(4):
+            add()
+        start = "%s@0" % self.head()
+        add(days=8)
+        lines = self.stale_lines("consolidate", "--since", start)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("has 6 entries behind its last save: Widget (entries/2031-01-widget.md, changed), Part 2"
+                      " (entries/2032-02-part2.md, new), Part 3 (entries/2032-03-part3.md, new) and 3 more.", lines[0])
 
     def test_stale_count_left_out_without_since_and_for_other_modes(self):
         add = self.stale_log()
@@ -2676,12 +2758,13 @@ class ReleaseTest(unittest.TestCase):
         for name in ("UNATTENDED", "RELEASES_URL"):
             self.addCleanup(setattr, check, name, getattr(check, name))
         check.UNATTENDED = False
-        self.requests, self.body, self.delay = [], b'{"tag_name": "v0.3.0"}', 0
+        self.requests, self.paths, self.body, self.delay = [], [], b'{"tag_name": "v0.3.0"}', 0
         test = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 test.requests.append(dict(self.headers))
+                test.paths.append(self.path)
                 time.sleep(test.delay)
                 try:
                     self.send_response(200)
@@ -2718,6 +2801,34 @@ class ReleaseTest(unittest.TestCase):
         self.assertEqual(self.release(), ([UPDATE_LINE], [], False))
         self.assertEqual(self.cache()["latest"], "0.3.0")
         self.assertNotIn("Authorization", self.requests[0])
+        self.assertEqual(self.paths, ["/releases/latest"])   # the one address, on a release as on a Dev build
+
+    def test_dev_build_is_told_of_a_release_at_or_after_it(self):
+        """#15: a Log on a Dev build hears of the newest release past its version, from the same address
+        a release asks; a later Dev build is never named (the upgrade mode reaches one only by name)."""
+        for have, tag, told in (("0.3.0-dev.2", b"v0.3.0", True),   # the release the build was on its way to
+                                ("0.2.1-dev.1", b"v0.3.0", True),
+                                ("0.3.1-dev.1", b"v0.3.0", False),   # the release before the build
+                                ("0.2.1-dev.1", b"v0.2.1-dev.2", False)):   # a Dev build is no release
+            self.forget()
+            self.stamp(have)
+            self.body = b'{"tag_name": "%s"}' % tag
+            line = UPDATE_LINE.replace("v0.2.0", "v" + have)
+            self.assertEqual(self.release(), ([line] if told else [], [], False), (have, tag))
+        self.assertEqual(self.paths, ["/releases/latest"] * 4)
+        self.release()
+        self.assertEqual(len(self.paths), 4)   # once a day, as on a release
+
+    def test_default_address_is_the_templates_releases_api_on_a_release_and_a_dev_build(self):
+        asked = []
+        self.addCleanup(setattr, check, "latest_release", check.latest_release)
+        check.latest_release = lambda url: asked.append(url) or "0.3.0"
+        check.RELEASES_URL = None
+        for have in ("0.2.0", "0.2.1-dev.1"):
+            self.forget()
+            self.stamp(have)
+            self.assertEqual(self.release()[0], [UPDATE_LINE.replace("v0.2.0", "v" + have)], have)
+        self.assertEqual(asked, ["https://api.github.com/repos/mileschintw/career-log-template/releases/latest"] * 2)
 
     def test_same_or_older_release_is_silent(self):
         for tag in (b"v0.2.0", b"v0.1.9"):

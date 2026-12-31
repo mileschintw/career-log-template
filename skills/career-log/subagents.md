@@ -4,7 +4,7 @@ How to write a subagent's prompt, check its reply, and give each one that writes
 
 ## The prompt
 
-A subagent starts with none of this session's context and has not read SKILL.md. Its prompt's first line points it at the section it follows (`Read <root>/skills/career-log/<file> whole and follow its <step or heading>`, with `<root>` replaced by the Log's absolute path); the rest of the prompt is only the data that section needs and this session alone knows (the user's answers, paths, names), never a copy of the section's instructions. Where a mode gives the prompt itself, use that prompt as the mode says.
+A subagent starts with none of this session's context and has not read SKILL.md. Its prompt's first line points it at the section it follows (`Read <root>/skills/career-log/<file> whole and follow its <step or heading>`, with `<root>` replaced by the Log's absolute path); the rest of the prompt is only the data that section needs and this session alone knows (the user's answers, paths, names), never a copy of the section's instructions. Where a mode gives the prompt itself, use that prompt as the mode says. Either way, when the *Trigger check* printed an `own rule:` line that this work touches, add it: `The user's own rule, which wins over the file's: <rule>`.
 
 ## The reply
 

@@ -10,4 +10,4 @@ The working tree is the staging area: write every file of the change and leave t
 
 ## Names appended to `.export-deny`
 
-When a mode says to deny the names of some entry files and `.export-deny` exists, run `python3 -I <root>/tools/deny_coverage.py entry --root <root> --commit <entry file>...` with one path per entry file the mode names, at once: before the mode commits the entries, and outside any bulk change's yes or no, so a Template export never scans with an old list. Follow its output; done when it prints `OK:` or ends with `sync: ok`.
+When a mode says to deny the names of some entry files and `.export-deny` exists, run `python3 -I <root>/tools/deny_coverage.py entry --root <root> --commit --session <session> <entry file>...` with one path per entry file the mode names, at once: before the mode commits the entries, and outside any bulk change's yes or no, so a Template export never scans with an old list. Follow its output; done when it prints `OK:` or ends with `sync: ok`.

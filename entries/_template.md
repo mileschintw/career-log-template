@@ -50,7 +50,7 @@ status: stub                # stub | imported | consolidated; a short note in pa
 <!-- What you learned; what you would do differently. -->
 
 ## Likely questions
-<!-- What an interviewer is most likely to ask, with draft answers. -->
+<!-- What an interviewer is most likely to ask: the question, a one-sentence answer and the section that holds the facts, as in `- *Why a fixed TTL?* No rate-change event existed (Decisions and trade-offs).` -->
 
 ## Past phrasings
 <!-- Reusable wordings, verbatim, at most two per claim per angle. A claim is one accomplishment or result; a wording that states two counts toward each. The angle is the resume target a wording suits: a target name from outputs/resumes/, or for a posting, the target closest to its role, or `general` for a wording that suits no single target (a neutral version, or an imported bullet that fits no target). One wording per line: the angle as a `**<angle>:**` label, the wording verbatim in straight double quotes, then where it appeared, cited once, as in `- **backend:** "Cut quote API p95 latency from 820 ms to 210 ms with a Redis rate cache" (outputs/resumes/backend.tex, 2026-03-02)`. The angle is the `**<angle>:**` label right after `- `; bold inside the quotes belongs to the wording, as in `- **general:** "**Distributed Transactions:** Built two-phase commit over strict two-phase locking" (sources/resumes/2024-draft.tex)`. A wording stays verbatim once written. Lines are removed only by write step 10, write › Save levels › To Archived (skills/career-log/modes/write.md) and consolidate steps 2 and 4 (skills/career-log/modes/consolidate.md). No record of where each was used. -->

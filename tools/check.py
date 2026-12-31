@@ -33,7 +33,8 @@ in this checkout (PLAYWRIGHT_FILES), asking the user when it does not.
 
 Mode state (check_mode_state), lines the mode files read in place of their own checks: in every
 mode, `direction <item>: set|empty|unreadable (<why>)` per Direction item (tools/config.py show
-says what it holds); in setup, `front page: template|trimmed|edited|missing` (config.py's
+says what it holds) and `own rule: <line>` per line of its `## Rules for the agent`, the user's own
+rules, which win over the Engine's; in setup, `front page: template|trimmed|edited|missing` (config.py's
 front_page_state), `eol: ok|wrong (...)` (SETUP.md step 2's check) and one `skill link <agent>:
 ok|missing|broken|elsewhere` line per row of SETUP.md step 4; in import, `gitignore inbox: ok|missing`, with
 a `next: now` step that adds and commits the lines; in scan, `scan window:`, window and
@@ -83,13 +84,14 @@ estimates past its threshold (half of what one Read call returns), in every mode
 next: line: the modes say what to do with an entry that size.
 
 Newer Template release: an `update: v<x> available (you have v<y>): ...` line, saying what to do with
-it, when the public Template has a release newer than tools/TEMPLATE_VERSION's version, and
-nothing otherwise. It asks GitHub's Releases API, for the Template tools/upgrade.py fetches
+it, when the public Template has a release newer than tools/TEMPLATE_VERSION's version (a release's,
+or a Dev build's: 0.4.1 is newer than 0.4.1-dev.3), and nothing otherwise; it names releases only,
+never a later Dev build. It asks GitHub's Releases API, for the Template tools/upgrade.py fetches
 (CAREER_LOG_RELEASES_URL overrides the address), at most once a day, for 2 seconds at most,
 sending nothing from the Log, and keeps the answer in ~/.career-log/release.json; offline,
 rate-limited or slow, it says nothing. It never asks with `update_check = "off"` in
-config.toml, in an unattended run, or without a released version in TEMPLATE_VERSION (the
-Template's source, an export's `next`). It only tells: the upgrade mode upgrades.
+config.toml, in an unattended run, or without a release's or Dev build's version in TEMPLATE_VERSION
+(the Template's source, an export's `next`). It only tells: the upgrade mode upgrades.
 
 Session hygiene (SKILL.md › Next up): every mode but log also prints a `mode start: <sha>@<time>`
 line (HEAD and the time, for `done --since`; the mode keeps its first check's, as the line says) and a `next: now, first:` line telling the agent to
@@ -108,9 +110,10 @@ work is done is skipped: import once there are entries, consolidate once no entr
 once stories/ holds a Talking points file. A step that needs a target the Log cannot name gets no line except right
 after the mode that leaves one (fit after scan-results, write after fit; interview never); nor does a mode with no
 fixed next step, or one that ends its flow. After consolidate, also a `Next:` line naming `audit` for each Target
-version whose stale count (tools/application.py stale: its two lists added together) is 3 or more now and was
-below 3 at `mode start`, with its entries: it shows once, on the run that crosses 3. After write, for an
-application folder saved since `mode start` without archived.md, from the family and tier `application.py start`
+version whose stale count (tools/application.py stale: its two lists added together) is 3 or more now, with
+its entries (the first three named, the rest counted), on the first consolidate or log run that finds it there
+and then on the first one of each later week, counted in 7-day steps from the save's commit (stale_nexts).
+After write, for an application folder saved since `mode start` without archived.md, from the family and tier `application.py start`
 recorded in its draft folder: a `Next:` line for a target run that updates the family's Target version with the
 Past phrasings bullets the save added that it lacks (none added: no line), or, when the family has no Target
 version yet, one that creates it from the application's resume; and a `Next:` line for setup when the role is
@@ -1216,14 +1219,14 @@ def profile_step(config):
 
 
 def check_mode_state(ctx):
-    """The state lines one mode reads: Direction items in every mode; setup's front page, line ends and
+    """The state lines one mode reads: Direction items and the user's own rules in every mode; setup's front page, line ends and
     skill links; import's inbox lines in .gitignore; scan's windows; interview's profile step."""
     config_tool = tools_module("config")
     try:
         config = config_tool.load(ctx.root)
     except config_tool.ConfigError:
         config = None   # check_config has stopped the run, but in setup
-    lines, nexts = direction_state(ctx), []
+    lines, nexts = direction_state(ctx) + ["own rule: %s" % r for r in config_tool.own_rules(ctx.root)], []
     if ctx.mode == "setup":
         try:
             lines.append("front page: %s" % config_tool.front_page_state(ctx.root))
@@ -1307,7 +1310,9 @@ def check_release(ctx):
             return [], [], False
         upgrade = tools_module("upgrade")
         have = upgrade.stamped(ctx.root)[0]
-        if not have or not upgrade.SEMVER.match(have):   # no stamp, or `next`: an unreleased export
+        # A Dev build compares too (#15), against the same releases: the upgrade mode's default target is
+        # the newest release, and a later Dev build, reached only by name, is never asked for or named
+        if not have or not upgrade.VERSION.match(have):   # no stamp, or `next`: an unreleased export
             return [], [], False
         now = time.time()
         known, latest = cached_release(ctx, now)
@@ -1513,19 +1518,26 @@ def entry_titles(root):
     return {e.path: app.one_line(entries.one_value(e.fields.get("title"))) or e.slug for e in entries.load(root)}
 
 
-STALE_AT = 3   # a Target version's stale count that gets a Next line, on the run that crosses it (#612)
+STALE_AT = 3   # a Target version's stale count that gets a Next line (#612)
+STALE_WEEK = 7 * 86400   # while it stays there, the line shows again on a week's first run (#28)
+STALE_RUNS = ("consolidate(", "log(")   # the commit subjects of the runs whose Next up holds the line
 
 
 def stale_nexts(root, guide, base, example=True):
     """A Next line for each Target version whose stale count (its two staleness lists added together,
-    tools/application.py stale) is STALE_AT or more now and was below it at commit <base>, the run's
-    start: it appears once, on the run that crosses, with no stored state. None when <base> is None.
-    example=False leaves out audit's English request to say, for a sentence the agent words itself."""
+    tools/application.py stale) is STALE_AT or more now, on the run whose start is commit <base>, when
+    no earlier run showed it this week. The earlier run is the last commit after the save and up to
+    <base> whose subject starts with one of STALE_RUNS (consolidate and log, whose Next up holds the
+    line); a week is STALE_WEEK counted from the save's commit. It shows when no such run exists, when
+    that run's count was below STALE_AT (the run that crosses it, or the first one after another mode
+    did), or when this run's last commit is in a later week than that run's: the first run of each
+    week, read from commit times, with no stored state. A run that made no commit is not seen, so the
+    next one shows it again. None when <base> is None. example=False leaves out audit's
+    English request to say, for a sentence the agent words itself."""
     if base is None:
         return []
     app = tools_module("application")
     titles = entry_titles(root)
-    held = set((git_out(root, "ls-tree", "-r", "-z", "--name-only", base, "--", "entries/") or "").split("\0"))
     said = guide.said("audit", example)
     out = []
     for name in logfiles.targets(root):
@@ -1533,19 +1545,34 @@ def stale_nexts(root, guide, base, example=True):
             res = app.stale(root, name)
         except app.AppError:
             continue
-        if not res or git_out(root, "merge-base", "--is-ancestor", res["saved"][0], base) is None:
+        saved = res and res["saved"][0]
+        if not saved or git_out(root, "merge-base", "--is-ancestor", saved, base) is None:
             continue   # not saved, saved during this run, or <base> is not in this Log: nothing to compare
-        since_save = "%s..%s" % (res["saved"][0], base)
-        # (entry, how it is behind, whether it already was at <base>)
-        behind = [(path, "changed", bool(git_out(root, "log", "-1", "--format=%h", since_save, "--", path)))
-                  for path, _, _ in res["changed"]]
-        behind += [(path, "new", path in held and not untracked) for path, _, untracked in res["new"]]
-        if not len(behind) >= STALE_AT > sum(was for *_, was in behind):
+        behind = [(path, "changed") for path, _, _ in res["changed"]] + [(path, "new") for path, _, _ in res["new"]]
+        if len(behind) < STALE_AT:
             continue
-        out.append("Next: %s. Target version `%s` has %d entries behind its last save: %s. It decides whether to"
-                   " refresh the Target version." % (said, name, len(behind), ", ".join(
-                       "%s (%s, %s)" % (titles.get(path, path), path, how) for path, how, _ in behind)))
+        commits = (git_out(root, "log", "--format=%H %ct %s", "%s..%s" % (saved, base)) or "").splitlines()
+        # the last earlier run whose Next up held the line: (sha, commit time)
+        last = next(((sha, int(when)) for sha, when, subject in (c.split(" ", 2) for c in commits if c.count(" ") >= 2)
+                     if subject.startswith(STALE_RUNS)), None)
+        if last and behind_at(root, res, saved, last[0]) >= STALE_AT:
+            week = lambda when: (when - int(git_out(root, "log", "-1", "--format=%ct", saved))) // STALE_WEEK
+            if week(int(git_out(root, "log", "-1", "--format=%ct", "HEAD"))) <= week(last[1]):
+                continue   # a run showed it this week already
+        named = ", ".join("%s (%s, %s)" % (titles.get(path, path), path, how) for path, how in behind[:NAMED])
+        more = " and %d more" % (len(behind) - NAMED) if len(behind) > NAMED else ""
+        out.append("Next: %s. Target version `%s` has %d entries behind its last save: %s%s. It decides whether to"
+                   " refresh the Target version." % (said, name, len(behind), named, more))
     return out
+
+
+def behind_at(root, res, saved, commit):
+    """A Target version's stale count at <commit>, from application.py stale's result <res> now: its
+    cited entries changed between the save and <commit>, and its new entries already there."""
+    held = set((git_out(root, "ls-tree", "-r", "-z", "--name-only", commit, "--", "entries/") or "").split("\0"))
+    since_save = "%s..%s" % (saved, commit)
+    return (sum(bool(git_out(root, "log", "-1", "--format=%h", since_save, "--", path)) for path, _, _ in res["changed"])
+            + sum(path in held and not untracked for path, _, untracked in res["new"]))
 
 
 def added_phrasings(root, base, cite):
